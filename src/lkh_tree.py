@@ -239,6 +239,80 @@ class LkhTree:
 
         return self.get_root_key(), rekey_package
 
+    def _depth(self, node_id: int) -> int:
+        depth = 0
+        parent = self.nodes[node_id].parent_id
+        while parent is not None:
+            depth += 1
+            parent = self.nodes[parent].parent_id
+        return depth
+
+    def add_member(self, member_id: str) -> tuple[bytes, list[dict[str, Any]], Optional[str]]:
+        """Add a member, rotating every key on its path (backward secrecy).
+
+        The shallowest empty leaf (left by an earlier revocation) is reused. If
+        there is none, the shallowest occupied leaf is split into two children.
+
+        Returns ``(new_root_key, package, displaced_member)``. Each package
+        entry carries a new node key encrypted under that node's *old* key, so
+        only existing members can open it. The new member, and the displaced
+        member (whose leaf moved), must be sent ``get_path_keys`` privately.
+        """
+        if not isinstance(member_id, str) or not member_id:
+            raise LkhError("member ID must be a non-empty string")
+        if member_id in self.member_leaf:
+            raise LkhError(f"member {member_id} is already in the LKH tree")
+
+        displaced: Optional[str] = None
+        leaves = [n for n in self.nodes.values() if n.left_id is None and n.right_id is None]
+        empty = [n for n in leaves if n.member_id is None]
+        if empty:
+            leaf = min(empty, key=lambda n: (self._depth(n.node_id), n.node_id))
+        else:
+            split = min(leaves, key=lambda n: (self._depth(n.node_id), n.node_id))
+            displaced = split.member_id
+            assert displaced is not None
+            next_id = max(self.nodes) + 1
+            moved = LkhNode(node_id=next_id, key=os.urandom(KEY_LENGTH),
+                            parent_id=split.node_id, member_id=displaced)
+            leaf = LkhNode(node_id=next_id + 1, key=os.urandom(KEY_LENGTH), parent_id=split.node_id)
+            self.nodes[moved.node_id] = moved
+            self.nodes[leaf.node_id] = leaf
+            split.left_id, split.right_id = moved.node_id, leaf.node_id
+            split.member_id = None
+            self.member_leaf[displaced] = moved.node_id
+
+        # The new leaf never reuses a key that a previous occupant knew.
+        leaf.key = os.urandom(KEY_LENGTH)
+        self.key_version += 1
+
+        package: list[dict[str, Any]] = []
+        curr_id: Optional[int] = leaf.parent_id
+        while curr_id is not None:
+            node = self.nodes[curr_id]
+            old_key = node.key
+            node.key = os.urandom(KEY_LENGTH)
+            # Skip nodes whose old key is useful to nobody but the displaced
+            # member (it receives its whole path privately).
+            if node.members_in_subtree - {displaced}:
+                nonce = os.urandom(NONCE_LENGTH)
+                aad = _lkh_aad(self.branch_path, curr_id, curr_id, self.key_version)
+                ct = AESGCM(old_key).encrypt(nonce, node.key, aad)
+                package.append({
+                    "target_node_id": curr_id,
+                    "encrypting_node_id": curr_id,
+                    "key_version": self.key_version,
+                    "nonce": base64.b64encode(nonce).decode("ascii"),
+                    "ciphertext": base64.b64encode(ct).decode("ascii"),
+                })
+            node.members_in_subtree.add(member_id)
+            curr_id = node.parent_id
+
+        leaf.member_id = member_id
+        leaf.members_in_subtree = {member_id}
+        self.member_leaf[member_id] = leaf.node_id
+        return self.get_root_key(), package, displaced
+
 
 class LkhClient:
     """Client-side LKH state machine holding path keys from leaf to root."""

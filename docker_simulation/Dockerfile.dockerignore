@@ -1,0 +1,7 @@
+# Whitelist: keep the build context tiny (the repo root contains a .venv, PDFs, ...)
+*
+!src
+!docker_simulation/requirements.txt
+!docker_simulation/sim
+!docker_simulation/dashboard
+**/__pycache__

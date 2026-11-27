@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""End-to-end check of a freshly started default (factory) simulation.
+
+  docker compose up -d --build && python3 e2e_test.py
+
+Drives every dashboard feature through the HTTP API and asserts the effect.
+It resets the simulation at the start and at the end.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DASH = "http://localhost:8000"
+MOTOR, OVEN = "factory/line3/motor", "factory/line3/oven"
+FACTORY = {"motor-01", "oven-01", "gateway", "dashboard", "vendor"}
+failures: list[str] = []
+
+
+def call(path: str, body: dict | None = None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(DASH + path, data, {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            raw, code = response.read(), response.status
+    except urllib.error.HTTPError as exc:
+        raw, code = exc.read(), exc.code
+    return code, raw.decode() if path.endswith((".csv", "/")) else json.loads(raw)
+
+
+def state(device: str | None = None):
+    return call("/api/state" + (f"?device={device}" if device else ""))[1]
+
+
+def ctrl():
+    return call("/api/controller")[1]["branches"]
+
+
+def devs():
+    return {d["id"]: d for d in state()["devices"]}
+
+
+def count(device: str, key: str) -> int:
+    return devs().get(device, {}).get("counts", {}).get(key, 0)
+
+
+def wait(condition, seconds: float = 25) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            if condition():
+                return True
+        except (KeyError, TypeError, StopIteration, OSError):
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def check(name: str, ok: bool, detail: object = "") -> None:
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  {detail}"))
+    if not ok:
+        failures.append(name)
+
+
+def in_sync(device: str, branch: str) -> bool:
+    held, live = devs()[device]["branches"][branch], ctrl()[branch]
+    leaf = next(n for n in live["tree"] if n["member"] == device)
+    fps = {str(n["id"]): n["fp"] for n in live["tree"]}
+    return (held["key_version"] == live["key_version"] and str(leaf["id"]) in held["path"]
+            and all(fps[node] == fp for node, fp in held["path"].items()))
+
+
+def converged(branch: str, version: int) -> bool:
+    return any(r["branch"] == branch and r["key_version"] == version and r["convergence_ms"] is not None
+               for r in state()["rekeys"])
+
+
+def progresses(device: str, key: str = "decrypt_ok", by: int = 2, seconds: float = 20) -> bool:
+    start = count(device, key)
+    return wait(lambda: count(device, key) >= start + by, seconds)
+
+
+def reset() -> bool:
+    # right after `up -d` some services may still be starting
+    return wait(lambda: call("/api/reset", {})[0] == 200, 60) and wait(lambda: set(devs()) == FACTORY and all(
+        in_sync(d, b) for b, i in ctrl().items() for d in i["members"]), 40)
+
+
+def main() -> None:
+    check("page is served", call("/")[1].lstrip().startswith("<!doctype html>"))
+    check("reset gives a clean, fully onboarded system", reset(), state())
+
+    check("all onboarding steps recorded", wait(lambda: all(
+        {"connected", "requested", "verified", "session", "keys", "acked"} <= set(d["steps"]) for d in devs().values())),
+        {k: sorted(v["steps"]) for k, v in devs().items()})
+    check("subscribers decrypt", progresses("gateway") and progresses("dashboard") and progresses("vendor"))
+    check("no rejects in steady state", state()["totals"]["decrypt_reject"] == 0, state()["reject_reasons"])
+    check("broker view shows ciphertext with demo plaintext", wait(lambda: any(
+        w["readers"] and '"v"' not in w["ciphertext"] for w in state()["wire"])))
+    check("key traffic listed", len(state()["bootstrap"]) > 0)
+    check("tree structure has fingerprints only", all(set(n) == {"id", "parent", "left", "right", "member", "fp"}
+          and len(n["fp"]) == 8 for i in ctrl().values() for n in i["tree"]))
+
+    # ---- revoke
+    oven_fp = ctrl()[OVEN]["key_fp"]
+    code, out = call("/api/revoke", {"branch": MOTOR, "device_id": "vendor"})
+    check("revoke accepted with 1 ciphertext", code == 200 and out["lkh_messages"] == 1, out)
+    check("remaining members converge", wait(lambda: converged(MOTOR, 2)), state()["rekeys"])
+    check("members in sync", wait(lambda: in_sync("gateway", MOTOR) and in_sync("motor-01", MOTOR)))
+    check("oven branch untouched", ctrl()[OVEN]["key_fp"] == oven_fp)
+    check("revoked device stays old", devs()["vendor"]["branches"][MOTOR]["key_version"] == 1)
+    before_ok = count("vendor", "decrypt_ok")
+    check("revoked device rejects new traffic", progresses("vendor", "decrypt_reject", 3))
+    check("revoked device decrypts nothing more", count("vendor", "decrypt_ok") <= before_ok + 1)
+    check("controller denies its resync", wait(lambda: any(e["kind"] == "resync_denied" for e in state("vendor")["history"])))
+    op = call(f"/api/op?branch={MOTOR}&version=2")[1]
+    check("operation detail available", op["type"] == "revoke" and op["changed"] and op["before"] and op["wraps"], op)
+    code, _ = call("/api/revoke", {"branch": MOTOR, "device_id": "gateway"})
+    check("cannot shrink a tree below 2", code == 400)
+
+    # ---- re-add the revoked device (reuses the empty leaf)
+    nodes_before = len(ctrl()[MOTOR]["tree"])
+    code, out = call("/api/join", {"branch": MOTOR, "device_id": "vendor"})
+    check("re-add vendor", code == 200 and out["key_version"] == 3, out)
+    check("empty leaf reused", len(ctrl()[MOTOR]["tree"]) == nodes_before)
+    check("everyone converges after re-add", wait(lambda: converged(MOTOR, 3) and all(
+        in_sync(d, MOTOR) for d in ("vendor", "gateway", "motor-01"))), state()["rekeys"])
+    check("vendor decrypts again", progresses("vendor"))
+
+    # ---- brand-new devices (split a leaf), all roles
+    code, out = call("/api/join", {"branch": MOTOR, "device_id": "historian", "role": "subscriber"})
+    check("add new subscriber (leaf split)", code == 200 and out["displaced"], out)
+    members = ["vendor", "gateway", "motor-01", "historian"]
+    check("all in sync after split", wait(lambda: converged(MOTOR, out["key_version"])
+          and all(in_sync(d, MOTOR) for d in members)), {"rekeys": state()["rekeys"][-1:]})
+    check("new device decrypts", progresses("historian"))
+    check("new device never rejected", count("historian", "decrypt_reject") == 0, devs()["historian"]["counts"])
+    code, out = call("/api/join", {"branch": MOTOR, "device_id": "sensor-x", "role": "publisher"})
+    check("add new publisher", code == 200, out)
+    check("new publisher in sync and publishing", wait(lambda: in_sync("sensor-x", MOTOR)) and progresses("sensor-x", "published"))
+    check("others accept the new publisher", wait(lambda: any(
+        "sensor-x" in w["topic"] and w["readers"] for w in state()["wire"])))
+    code, out = call("/api/join", {"branch": OVEN, "device_id": "both-1", "role": "both"})
+    check("add publisher+subscriber to oven", code == 200 and wait(lambda: in_sync("both-1", OVEN))
+          and progresses("both-1"), out)
+    code, out = call("/api/join", {"branch": OVEN, "device_id": "historian"})
+    check("add running added device to second branch", code == 200 and wait(
+        lambda: in_sync("historian", OVEN) and in_sync("historian", MOTOR)), out)
+    code, out = call("/api/join", {"branch": OVEN, "device_id": "vendor"})
+    check("add static device to a new branch", code == 200 and wait(lambda: in_sync("vendor", OVEN)), out)
+    for bad, why in [({"branch": MOTOR, "device_id": "gateway"}, "duplicate member"),
+                     ({"branch": MOTOR, "device_id": "../x"}, "bad name"),
+                     ({"branch": MOTOR, "device_id": "controller"}, "reserved name"),
+                     ({"branch": "nope", "device_id": "z1"}, "unknown branch"),
+                     ({"branch": MOTOR, "device_id": "z2", "role": "admin"}, "bad role")]:
+        code, out = call("/api/join", bad)
+        check(f"join rejects {why}", code == 400, out)
+    code, out = call("/api/revoke", {"branch": MOTOR, "device_id": "historian"})
+    check("revoke an added device", code == 200 and wait(lambda: converged(MOTOR, out["key_version"])), out)
+
+    # ---- offline then resync
+    call("/api/device", {"device_id": "motor-01", "cmd": "offline"})
+    check("device goes offline", wait(lambda: devs()["motor-01"]["offline"]))
+    published = count("motor-01", "published")
+    time.sleep(4.5)
+    check("offline device stops publishing", count("motor-01", "published") <= published + 1)
+    code, out = call("/api/revoke", {"branch": MOTOR, "device_id": "sensor-x"})
+    version = out["key_version"]
+    time.sleep(2)
+    check("offline member blocks convergence", not converged(MOTOR, version))
+    call("/api/device", {"device_id": "motor-01", "cmd": "online"})
+    check("back online: resync brings it current", wait(lambda: in_sync("motor-01", MOTOR) and converged(MOTOR, version)),
+          devs()["motor-01"])
+    check("it publishes again", progresses("motor-01", "published"))
+
+    # ---- restart
+    call("/api/device", {"device_id": "dashboard", "cmd": "restart"})
+    check("restart re-onboards", wait(lambda: any(e["kind"] == "restarted" for e in state("dashboard")["history"])
+          and in_sync("dashboard", OVEN)))
+    check("restarted device decrypts", progresses("dashboard"))
+    call("/api/device", {"device_id": "gateway", "cmd": "restart"})
+    check("restarted multi-branch device recovers", wait(lambda: in_sync("gateway", OVEN) and in_sync("gateway", MOTOR)))
+
+    # ---- attacks
+    time.sleep(3)
+    for kind, reason in [("replay", ("replay", "stale_version")), ("tamper", ("auth_failed", "stale_version")),
+                         ("redirect", ("auth_failed", "stale_version")), ("forge", ("auth_failed", "stale_version"))]:
+        before = state()["reject_reasons"]
+        code, out = call("/api/attack", {"attack": kind, "topic": f"{OVEN}/temp"})
+        check(f"attack {kind} is rejected", code == 200 and wait(lambda: any(
+            state()["reject_reasons"].get(r, 0) > before.get(r, 0) for r in reason), 8), (out, state()["reject_reasons"]))
+    check("attack counters", sum(state()["attacks"].values()) == 4, state()["attacks"])
+
+    # ---- network emulation
+    call("/api/netem", {"target": "oven-01", "delay_ms": 300, "loss_pct": 0})
+    check("netem applied", wait(lambda: devs()["oven-01"]["netem"].startswith("delay 300")), devs()["oven-01"]["netem"])
+    check("delay visible in latency", wait(lambda: any((p["lat"] or 0) > 80 for p in state()["series"]), 15),
+          state()["series"][-8:])
+    call("/api/netem", {"target": "oven-01", "delay_ms": 0, "loss_pct": 0})
+    check("netem cleared", wait(lambda: devs()["oven-01"]["netem"] == "cleared"))
+    call("/api/netem", {"target": "controller", "delay_ms": 150, "loss_pct": 0})
+    check("controller netem", wait(lambda: state()["controller_netem"].startswith("delay 150")), state()["controller_netem"])
+    code, out = call("/api/revoke", {"branch": OVEN, "device_id": "vendor"})
+    rekey = lambda: next(r for r in state()["rekeys"] if r["branch"] == OVEN and r["key_version"] == out["key_version"])
+    check("slow controller slows convergence", wait(lambda: (rekey()["convergence_ms"] or 0) > 100), rekey())
+    check("netem validation", call("/api/netem", {"target": "controller", "delay_ms": 99999})[0] == 400)
+    call("/api/netem", {"target": "controller", "delay_ms": 0, "loss_pct": 0})
+
+    # ---- experiment, scaling, CSV
+    code, out = call("/api/experiment", {"branch": MOTOR, "count": 4, "rejoin": True})
+    check("experiment starts", code == 200, out)
+    check("experiment finishes cleanly", wait(lambda: not state()["experiment"]["running"], 90)
+          and state()["experiment"]["done"] == 4 and "did not" not in state()["experiment"]["message"], state()["experiment"])
+    csv = call("/api/rekeys.csv")[1].strip().splitlines()
+    check("CSV has all changes", csv[0].startswith("type,branch,device") and len(csv) - 1 >= 14, len(csv))
+    code, rows = call("/api/scaling")
+    check("scaling curve", code == 200 and rows[-1]["n"] == 1024 and rows[-1]["lkh_revoke"] <= 19
+          and rows[-1]["unicast_revoke"] == 1023, rows)
+
+    check("no internal errors", not [e for e in state()["events"] if e["kind"] in
+          ("device_error", "controller_error", "netem_failed", "onboard_failed")],
+          [e for e in state()["events"] if "error" in e["kind"] or "failed" in e["kind"]])
+
+    # ---- reset
+    check("reset restores the factory scenario", reset(), state())
+    check("reset clears versions and history", all(i["key_version"] == 1 and not i["revoked"] and not i["ops"]
+          for i in ctrl().values()) and not state()["rekeys"] and not state()["attacks"])
+    check("traffic flows after reset", progresses("gateway") and progresses("vendor"))
+    code, out = call("/api/join", {"branch": MOTOR, "device_id": "historian", "role": "subscriber"})
+    check("a removed name can be added again", code == 200 and wait(lambda: in_sync("historian", MOTOR))
+          and progresses("historian"), out)
+    check("final reset", reset())
+
+    print(f"\n{len(failures)} failure(s)" + (": " + ", ".join(failures) if failures else ""))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

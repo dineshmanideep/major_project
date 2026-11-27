@@ -1,0 +1,39 @@
+{
+  "branches": {
+    "factory/line3/motor": [
+      "motor-01",
+      "gateway",
+      "vendor"
+    ],
+    "factory/line3/oven": [
+      "oven-01",
+      "gateway",
+      "dashboard"
+    ]
+  },
+  "devices": {
+    "motor-01": {
+      "publish": {
+        "branch": "factory/line3/motor",
+        "topic": "factory/line3/motor/speed",
+        "interval": 2
+      }
+    },
+    "oven-01": {
+      "publish": {
+        "branch": "factory/line3/oven",
+        "topic": "factory/line3/oven/temp",
+        "interval": 2
+      }
+    },
+    "gateway": {
+      "subscribe": true
+    },
+    "dashboard": {
+      "subscribe": true
+    },
+    "vendor": {
+      "subscribe": true
+    }
+  }
+}

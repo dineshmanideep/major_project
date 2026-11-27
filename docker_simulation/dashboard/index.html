@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>MP-1 Secure MQTT Simulation</title>
+<style>
+  :root { color-scheme:light; --bg:#f4f6f8; --card:#fff; --ink:#18212d; --mute:#5d6879; --line:#dfe3e9; --soft:#eef1f5;
+          --ok:#177a47; --bad:#c0362c; --warn:#a96400; --acc:#2456d6; --alt:#d9701a; --vio:#7a45c4; }
+  @media (prefers-color-scheme: dark) { :root { color-scheme:dark; --bg:#11151b; --card:#1a2029; --ink:#e7eaef; --mute:#9aa5b5; --line:#2c3542; --soft:#232b36;
+          --ok:#4cc38a; --bad:#f07365; --warn:#e0a545; --acc:#7aa0ff; --alt:#f29a4a; --vio:#b58cf0; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+  main { padding:12px 16px 40px; }
+  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line); padding:10px 16px 0; }
+  .top { display:flex; gap:20px; align-items:center; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; } h2 { font-size:15px; margin:0 0 8px; } h3 { font-size:13px; margin:12px 0 6px; color:var(--mute); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--bad); margin-right:5px; } .dot.on { background:var(--ok); }
+  .kpi { display:flex; gap:18px; flex-wrap:wrap; flex:1; } .kpi b { font-size:17px; margin-right:4px; } .kpi span { color:var(--mute); font-size:12px; }
+  nav { display:flex; gap:2px; margin-top:8px; flex-wrap:wrap; }
+  nav button { border:0; border-bottom:3px solid transparent; border-radius:0; background:none; padding:7px 12px; }
+  nav button.on { border-bottom-color:var(--acc); font-weight:600; }
+  button, select, input { font:inherit; padding:5px 10px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
+  input[type=range] { padding:0; width:180px; } input[type=number] { width:80px; }
+  button { cursor:pointer; } button:hover:not(:disabled) { background:var(--soft); } button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; } button.primary:hover:not(:disabled) { background:var(--acc); filter:brightness(1.1); }
+  button.danger { border-color:var(--bad); color:var(--bad); } button.step.on { border-color:var(--acc); background:var(--soft); font-weight:600; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; overflow-x:auto; min-width:0; }
+  .grid { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr)); align-items:start; }
+  .split { display:grid; gap:12px; grid-template-columns:minmax(0,3fr) minmax(0,2fr); align-items:start; }
+  @media (max-width:900px) { .split { grid-template-columns:minmax(0,1fr); } }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; } th,td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:top; }
+  td.wrap { white-space:normal; word-break:break-all; }
+  tr.pick { cursor:pointer; } tr.pick:hover, tr.sel { background:var(--soft); }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); } .mut { color:var(--mute); }
+  code, .mono { font:12px ui-monospace,monospace; }
+  .tag { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; border:1px solid currentColor; }
+  #banner { border-left:4px solid var(--acc); } #banner div:not(:first-child) { color:var(--mute); font-size:13px; }
+  #toast { position:fixed; bottom:16px; right:16px; max-width:min(440px,90vw); padding:10px 14px; border-radius:8px; background:var(--card); border:2px solid var(--ok); box-shadow:0 4px 18px #0004; z-index:10; }
+  #toast.err { border-color:var(--bad); }
+  .log { font:12px ui-monospace,monospace; max-height:300px; overflow:auto; white-space:pre; }
+  .steps { display:flex; gap:4px; flex-wrap:wrap; } .steps div { flex:1; min-width:76px; border-top:4px solid var(--line); padding-top:4px; font-size:12px; } .steps div.done { border-top-color:var(--ok); }
+  svg text { fill:var(--ink); font:12px ui-monospace,monospace; text-anchor:middle; } svg text.sm { font-size:10px; fill:var(--mute); }
+  svg .edge { stroke:var(--line); stroke-width:2; } svg .node circle { fill:var(--card); stroke:var(--mute); stroke-width:2; cursor:pointer; }
+  svg .node.empty circle { stroke-dasharray:4 3; opacity:.6; } svg .node.path circle { stroke:var(--acc); stroke-width:4; }
+  svg .node.changed circle { stroke:var(--alt); stroke-width:4; fill:color-mix(in srgb, var(--alt) 18%, var(--card)); }
+  svg .node.gone circle { stroke:var(--bad); stroke-width:4; fill:color-mix(in srgb, var(--bad) 20%, var(--card)); }
+  svg .node.applied circle { stroke:var(--ok); stroke-width:4; fill:color-mix(in srgb, var(--ok) 18%, var(--card)); }
+  svg .node.pending circle { stroke:var(--warn); stroke-width:4; }
+  svg .node.private circle { stroke:var(--vio); stroke-width:4; fill:color-mix(in srgb, var(--vio) 18%, var(--card)); }
+  svg .wrapline { fill:none; stroke:var(--vio); stroke-width:2; stroke-dasharray:5 3; }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:var(--mute); } .legend i { display:inline-block; width:11px; height:11px; border-radius:50%; border:3px solid; margin-right:4px; vertical-align:-1px; }
+  canvas { width:100%; height:240px; display:block; } canvas#flow { height:420px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <h1>MP-1 secure MQTT</h1>
+    <div><span class="dot" id="live"></span><span id="liveText" class="mut">connecting</span></div>
+    <div class="kpi" id="kpi"></div>
+    <button class="danger" id="resetBtn" data-act="reset">Reset simulation</button>
+  </div>
+  <nav id="tabs">
+    <button data-tab="overview" class="on">Overview</button><button data-tab="tree">Key tree</button>
+    <button data-tab="devices">Devices</button><button data-tab="messages">Messages</button>
+    <button data-tab="charts">Charts &amp; experiments</button><button data-tab="network">Network &amp; attacks</button>
+  </nav>
+</header>
+<main>
+  <div class="card" id="banner"><div>Waiting for the simulation…</div></div>
+
+  <section id="tab-overview">
+    <div class="card">
+      <h2>Try it in four steps</h2>
+      <div>1. <b>Key tree</b>: click a member leaf and press <b>Revoke</b>, then step through what changed.<br>
+        2. <b>Key tree</b>: add the device back, or add a new one.<br>
+        3. <b>Devices</b>: take a device offline, revoke someone else, bring it back and watch it resync.<br>
+        4. <b>Network &amp; attacks</b>: replay or tamper with packets, or add delay and loss.</div>
+    </div>
+    <div class="grid" id="branchCards"></div>
+    <div class="card"><h2>Membership changes</h2><div id="rekeys"></div></div>
+    <div class="card">
+      <h2>Event log</h2>
+      <div class="row">
+        <select id="logDevice"></select>
+        <select id="logKind"><option value="">important events</option><option value="*">everything</option><option value="rekey">key changes</option><option value="reject">rejections</option><option value="attack">attacks</option></select>
+        <input id="logSearch" placeholder="search text">
+      </div>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+
+  <section id="tab-tree" hidden>
+    <div class="card">
+      <div class="row">Branch <select id="treeBranch"></select> View <select id="treeOp"></select></div>
+      <div class="row" id="stepRow" hidden>
+        <button class="step" data-step="1">1 Affected path</button><button class="step" data-step="2">2 New keys</button>
+        <button class="step" data-step="3">3 Key package</button><button class="step" data-step="4">4 Members update</button>
+        <button data-act="play">Play</button>
+      </div>
+      <div id="treeText" class="mut"></div>
+      <div id="treeSvg" style="overflow:auto"></div>
+      <div class="legend">
+        <span><i style="border-color:var(--acc)"></i>selected path</span><span><i style="border-color:var(--alt)"></i>key being replaced</span>
+        <span><i style="border-color:var(--bad)"></i>leaving</span><span><i style="border-color:var(--vio)"></i>gets keys privately</span>
+        <span><i style="border-color:var(--ok)"></i>updated</span><span><i style="border-color:var(--warn)"></i>waiting</span><span>numbers inside are node ids; text is a key fingerprint (never the key)</span>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="card"><h2>Selected node</h2><div id="nodeInfo" class="mut">Click a node in the tree.</div></div>
+      <div class="card">
+        <h2>Add a member to this branch</h2>
+        <div class="row">
+          <input id="joinName" list="joinList" placeholder="new or existing name" maxlength="32">
+          <datalist id="joinList"></datalist>
+          <select id="joinRole"><option value="subscriber">subscriber</option><option value="publisher">publisher</option><option value="both">publisher + subscriber</option></select>
+          <button class="primary" data-act="join">Add member</button>
+        </div>
+        <div class="mut">A new name creates a new device. An existing device (for example a revoked one) is re-added and keeps its role. Every key on the new member's path changes, so it cannot read earlier traffic.</div>
+      </div>
+    </div>
+    <div class="card" id="pkgCard" hidden><h2>Key package for this change</h2><div id="pkg"></div></div>
+  </section>
+
+  <section id="tab-devices" hidden>
+    <div class="split">
+      <div class="card">
+        <div class="row"><input id="devSearch" placeholder="search devices">
+          <select id="devFilter"><option value="">all states</option><option>active</option><option>stale</option><option>revoked</option><option>offline</option><option>onboarding</option></select>
+          <span class="mut" id="devCount"></span></div>
+        <div id="devTable"></div>
+      </div>
+      <div class="card"><div id="devDetail" class="mut">Click a device to see its keys, onboarding steps and history.</div></div>
+    </div>
+  </section>
+
+  <section id="tab-messages" hidden>
+    <div class="card">
+      <h2>Live message flow</h2>
+      <div class="legend"><span><i style="border-color:var(--acc)"></i>publish to broker</span><span><i style="border-color:var(--ok)"></i>accepted</span><span><i style="border-color:var(--bad)"></i>rejected</span><span><i style="border-color:var(--alt)"></i>attacker packet</span></div>
+      <canvas id="flow"></canvas>
+    </div>
+    <div class="card"><h2>What the broker sees vs what an authorised device reads</h2>
+      <div class="mut">The right column is a <b>demo-only</b> side channel: subscribers send a sample straight to this page, not through the broker.</div>
+      <div id="wire"></div></div>
+    <div class="card"><h2>Key traffic through the broker (all signed or encrypted)</h2><div id="boot"></div></div>
+  </section>
+
+  <section id="tab-charts" hidden>
+    <div class="card">
+      <h2>Batch experiment</h2>
+      <div class="row">Branch <select id="expBranch"></select> Revocations <input type="number" id="expCount" value="5" min="1" max="200">
+        <label><input type="checkbox" id="expRejoin" checked> re-add each device afterwards</label>
+        <button class="primary" data-act="expStart">Run</button><button data-act="expStop">Stop</button>
+        <a href="/api/rekeys.csv" download><button>Download CSV</button></a></div>
+      <div id="expStatus" class="mut"></div>
+    </div>
+    <div class="grid">
+      <div class="card"><div class="row"><h2>Messages per key change</h2><button data-png="cMsgs">Save PNG</button></div><canvas id="cMsgs"></canvas></div>
+      <div class="card"><div class="row"><h2>Time until all members updated (ms)</h2><button data-png="cConv">Save PNG</button></div><canvas id="cConv"></canvas></div>
+      <div class="card"><div class="row"><h2>Messages per second, last 90 s</h2><button data-png="cRate">Save PNG</button></div><canvas id="cRate"></canvas></div>
+      <div class="card"><div class="row"><h2>End-to-end latency (ms), last 90 s</h2><button data-png="cLat">Save PNG</button></div><canvas id="cLat"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="row"><h2>Scaling: LKH vs one message per member</h2><button class="primary" data-act="scaling">Compute</button><button data-png="cScale">Save PNG</button></div>
+      <div class="mut">Runs the real tree code for 4 to 1024 members on the controller. Counts only; no network traffic is sent.</div>
+      <canvas id="cScale"></canvas><div id="scaleTable"></div>
+    </div>
+  </section>
+
+  <section id="tab-network" hidden>
+    <div class="grid">
+      <div class="card">
+        <h2>Attacker</h2>
+        <div class="row">Target topic <select id="atkTopic"></select></div>
+        <div class="row"><button data-attack="replay">Replay</button><button data-attack="tamper">Tamper</button><button data-attack="redirect">Redirect topic</button><button data-attack="forge">Forge</button></div>
+        <div class="mut" id="atkInfo"></div>
+        <h3>Rejections by reason</h3><div id="rejects"></div>
+      </div>
+      <div class="card">
+        <h2>Network delay and loss</h2>
+        <div class="row">Apply to <select id="netTarget"></select></div>
+        <div class="row">Delay <input type="range" id="netDelay" min="0" max="1000" step="10" value="100"> <b id="netDelayV">100 ms</b></div>
+        <div class="row">Loss <input type="range" id="netLoss" min="0" max="30" step="1" value="0"> <b id="netLossV">0 %</b></div>
+        <div class="row"><button class="primary" data-act="netApply">Apply</button><button data-act="netClear">Clear</button></div>
+        <div class="mut">Uses Linux <code>tc netem</code> on the <b>outgoing</b> traffic of that container. Delaying a publisher raises end-to-end latency; delaying the controller slows key changes. Devices sharing a container are affected together. MQTT runs over TCP, so loss shows up as extra delay.</div>
+        <div id="netState"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toast" hidden></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = v => v === null || v === undefined || v === "" ? "–" : v;
+const clock = ts => new Date(ts * 1000).toLocaleTimeString();
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+let S = null, C = null;                    // dashboard state, controller state
+let tab = "overview", selDevice = null, selNode = null, selOp = "live", step = 1, opData = null, playTimer = null;
+let events = [], since = 0, runId = null, particles = [], scaling = null, attackerState = null, ticks = 0;
+
+// ---------------------------------------------------------------- helpers
+const cache = new Map();
+function set(id, html) { if (cache.get(id) !== html) { cache.set(id, html); $(id).innerHTML = html; } }
+function options(id, list) {                // list of [value, label]; keeps the current choice
+  const el = $(id), sig = JSON.stringify(list);
+  if (el.dataset.sig === sig) return;
+  const old = el.value; el.dataset.sig = sig;
+  el.innerHTML = list.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+  if (list.some(([v]) => v === old)) el.value = old;
+}
+let toastTimer;
+function toast(text, bad) {
+  const t = $("toast"); t.textContent = text; t.className = bad ? "err" : ""; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, bad ? 8000 : 4500);
+}
+async function getJson(url) { const r = await fetch(url); if (!r.ok) throw new Error((await r.json()).error || r.status); return r.json(); }
+async function post(path, body, success) {
+  try {
+    const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+    const out = await r.json();
+    if (!r.ok) { toast(out.error || "request failed", true); return null; }
+    if (success) toast(typeof success === "function" ? success(out) : success);
+    setTimeout(tick, 250);
+    return out;
+  } catch (e) { toast("Dashboard unreachable: " + e.message, true); return null; }
+}
+
+// ---------------------------------------------------------------- derived
+const branches = () => C ? Object.keys(C.branches) : [];
+const device = id => S && S.devices.find(d => d.id === id);
+const memberOf = id => branches().filter(b => C.branches[b].members.includes(id));
+const revokedFrom = id => branches().filter(b => C.branches[b].revoked.includes(id));
+function status(d) {
+  if (d.offline) return "offline";
+  if (!d.onboarded) return "onboarding";
+  const mine = memberOf(d.id);
+  if (!mine.length) return revokedFrom(d.id).length ? "revoked" : "onboarding";
+  return mine.some(b => !d.branches[b] || d.branches[b].key_version !== C.branches[b].key_version) ? "stale" : "active";
+}
+const statusClass = s => ({active:"ok", revoked:"bad", offline:"mut", stale:"warn", onboarding:"warn"}[s]);
+const statusTag = s => `<span class="tag ${statusClass(s)}">${s}</span>`;
+const role = d => [d.publishes ? "publisher" : "", d.subscribes ? "subscriber" : ""].filter(Boolean).join(" + ") || "–";
+
+const REASONS = {
+  stale_version: "sent with an old key version (a revoked sender, or a message in flight during a key change)",
+  key_version_ahead: "newer key version than the receiver holds (revoked, offline, or not yet updated)",
+  replay: "an exact copy of a message already received",
+  auth_failed: "failed the integrity check (tampered, forged or moved to another topic)",
+  malformed: "not a valid encrypted envelope",
+};
+function describe(e) {
+  const who = e.source, dev = e.device;
+  switch (e.kind) {
+    case "rekey_broadcast": return `${dev} ${e.type === "join" ? "joined" : "was revoked from"} ${e.branch}: key v${e.key_version}, ${e.lkh_messages} broadcast ciphertext(s) vs ${e.unicast_messages} one-per-member.`;
+    case "rekey_applied": return `${who} updated ${e.branch} to key v${e.key_version}.`;
+    case "credential_installed": return `${who} received its keys for ${e.branch} (v${e.key_version}).`;
+    case "rekey_failed": return `${who} could not open the key package for ${e.branch}: it holds none of the wrapping keys.`;
+    case "resync_requested": return `${who} asked the controller for current keys (${e.reason}).`;
+    case "resync_served": return `Controller re-sent current keys to ${dev}.`;
+    case "resync_denied": return `Controller refused ${dev}: it is not a member of ${e.branch}.`;
+    case "update_denied": return `No keys for ${dev} on ${e.branch}: revoked.`;
+    case "decrypt_reject": return `${who} rejected a message on ${e.topic}: ${REASONS[e.reason] || e.reason}.`;
+    case "attack": return `Attacker sent a "${e.attack}" packet on ${e.topic}.`;
+    case "onboarded": return who === "controller" ? `Controller verified ${dev} and answered with an ML-KEM ciphertext.` : `${who} established its session key.`;
+    case "went_offline": return `${who} went offline.`;
+    case "back_online": return `${who} is back online and catching up.`;
+    case "restarted": return `${who} restarted and is onboarding again.`;
+    case "netem_applied": return `Network setting on ${who}: ${e.setting}.`;
+    case "netem_failed": return `Network setting failed on ${who}: ${e.error}`;
+    case "controller_reset": return "Controller rebuilt the original trees.";
+    default: return `${who}: ${e.kind.replace(/_/g, " ")}${dev ? " " + dev : ""}${e.error ? " – " + e.error : ""}${e.reason ? " (" + e.reason + ")" : ""}`;
+  }
+}
+
+// ---------------------------------------------------------------- header, banner, overview
+function renderHeader() {
+  const lat = S.e2e_latency_ms, t = S.totals;
+  set("kpi", [["devices", S.devices.length], ["published", t.published], ["decrypted", t.decrypt_ok], ["rejected", t.decrypt_reject],
+    ["ms median latency", fmt(lat.p50)], ["ms p95", fmt(lat.p95)]].map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join(""));
+  const notable = ["rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
+  const seen = new Set(), lines = [];
+  for (let i = events.length - 1; i >= 0 && lines.length < 3; i--) {
+    const e = events[i]; if (!notable.includes(e.kind)) continue;
+    const text = describe(e); if (!seen.has(text)) { seen.add(text); lines.push(`<div>${esc(clock(e.ts))} — ${esc(text)}</div>`); }
+  }
+  const down = !C ? '<div class="bad">The controller is not reachable.</div>' : "";
+  set("banner", down + (lines.join("") || "<div>Everything is running. No key changes or attacks yet.</div>"));
+}
+function convergence(r) {
+  if (r.convergence_ms !== null) return r.convergence_ms;
+  const waiting = r.members.filter(m => !(m in r.applied));
+  const superseded = S.rekeys.some(x => x.branch === r.branch && x.key_version > r.key_version);
+  return `<span class="warn">${superseded ? "never completed" : "waiting"}: ${esc(waiting.slice(0, 3).join(", "))}${waiting.length > 3 ? "…" : ""}</span>`;
+}
+function renderOverview() {
+  set("branchCards", branches().map(b => { const i = C.branches[b]; return `<div class="card"><h2><code>${esc(b)}</code></h2>
+    <div>Key version <b>${i.key_version}</b> · root fingerprint <code>${i.key_fp}</code></div>
+    <div>Members (${i.members.length}): ${i.members.map(m => { const d = device(m); return `<a href="#" data-device="${esc(m)}">${esc(m)}</a>${d && status(d) !== "active" ? ` <span class="${statusClass(status(d))}">(${status(d)})</span>` : ""}`; }).join(", ")}</div>
+    <div class="mut">Revoked: ${esc(i.revoked.join(", ") || "none")}</div></div>`; }).join(""));
+  set("rekeys", S.rekeys.length ? `<table><tr><th>Time</th><th>Change</th><th>Branch</th><th>Key v</th><th>Members</th><th>LKH broadcast</th><th>Private</th><th>One-per-member</th><th>Bytes</th><th>All updated (ms)</th></tr>${
+    S.rekeys.slice().reverse().map(r => `<tr class="pick" data-open-op="${r.key_version}" data-branch="${esc(r.branch)}"><td>${clock(r.ts)}</td><td>${r.type === "join" ? "added" : "revoked"} <b>${esc(r.device)}</b></td><td><code>${esc(r.branch)}</code></td><td>${r.key_version}</td><td>${r.members_before} → ${r.members_after}</td><td>${r.lkh_messages}</td><td>${r.private_messages}</td><td>${r.unicast_messages}</td><td>${r.lkh_bytes}</td><td>${convergence(r)}</td></tr>`).join("")}</table><div class="mut">Click a row to see it on the tree.</div>`
+    : '<div class="mut">No changes yet. Revoke a member in the Key tree tab.</div>');
+  options("logDevice", [["", "all sources"], ["controller", "controller"], ["attacker", "attacker"], ...S.devices.map(d => d.id).sort().map(i => [i, i])]);
+  const src = $("logDevice").value, kind = $("logKind").value, q = $("logSearch").value.toLowerCase();
+  const quiet = ["published","decrypt_ok","branch_update_sent","onboard_requested","device_up","ack_verified"];
+  const keyKinds = ["rekey_broadcast","rekey_applied","rekey_failed","credential_installed","resync_requested","resync_served","resync_denied","update_denied"];
+  const rows = [];
+  for (let i = events.length - 1; i >= 0 && rows.length < 150; i--) {
+    const e = events[i];
+    if (src && e.source !== src && e.device !== src) continue;
+    if (kind === "" && (quiet.includes(e.kind) || e.kind === "decrypt_reject")) continue;
+    if (kind === "rekey" && !keyKinds.includes(e.kind)) continue;
+    if (kind === "reject" && e.kind !== "decrypt_reject") continue;
+    if (kind === "attack" && e.kind !== "attack") continue;
+    const line = `${clock(e.ts)}  ${e.source.padEnd(12)} ${describe(e)}`;
+    if (!q || line.toLowerCase().includes(q)) rows.push(line);
+  }
+  set("log", esc(rows.join("\n") || "no matching events"));
+}
+
+// ---------------------------------------------------------------- key tree
+function currentOpMeta() { const b = $("treeBranch").value; return b && C ? C.branches[b].ops.find(o => String(o.key_version) === selOp) : null; }
+async function loadOp() {
+  const b = $("treeBranch").value;
+  if (selOp === "live" || !currentOpMeta()) { opData = null; return; }
+  if (opData && opData.branch === b && String(opData.key_version) === selOp && opData.ts === currentOpMeta().ts) return;
+  try { opData = await getJson(`/api/op?branch=${encodeURIComponent(b)}&version=${selOp}`); } catch (e) { opData = null; }
+}
+function pathOf(nodes, member) {
+  const byId = new Map(nodes.map(n => [n.id, n])), path = [];
+  let n = nodes.find(x => x.member === member);
+  while (n) { path.push(n.id); n = byId.get(n.parent); }
+  return path;
+}
+function drawTree(nodes, classes, wraps) {
+  const byId = new Map(nodes.map(n => [n.id, n])), pos = new Map(); let leaf = 0, depthMax = 0;
+  const GAP = 86, LEVEL = 82;
+  (function place(id, depth) {
+    const n = byId.get(id); if (!n) return 0;
+    depthMax = Math.max(depthMax, depth);
+    let x;
+    if (n.left === null) x = leaf++ * GAP + GAP / 2;
+    else x = (place(n.left, depth + 1) + place(n.right, depth + 1)) / 2;
+    pos.set(id, {x, y: depth * LEVEL + 30}); return x;
+  })(1, 0);
+  const width = Math.max(leaf * GAP, 260), height = depthMax * LEVEL + 100;
+  let svg = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block;margin:0 auto">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--vio)"/></marker></defs>`;
+  for (const n of nodes) if (n.parent !== null) { const a = pos.get(n.id), p = pos.get(n.parent); svg += `<line class="edge" x1="${a.x}" y1="${a.y}" x2="${p.x}" y2="${p.y}"/>`; }
+  for (const n of nodes) {
+    const {x, y} = pos.get(n.id), empty = n.left === null && n.member === null;
+    const cls = ["node", empty ? "empty" : "", classes.get(n.id) || "", selNode === n.id ? "path" : ""].join(" ");
+    svg += `<g class="${cls}" data-node="${n.id}"><title>node ${n.id}${n.member ? " – " + esc(n.member) : ""}</title><circle cx="${x}" cy="${y}" r="17"/><text x="${x}" y="${y + 4}" style="pointer-events:none">${n.id}</text><text class="sm" x="${x}" y="${y + 30}">${n.fp}</text>`;
+    if (n.left === null) { const name = n.member || "empty"; svg += `<text x="${x}" y="${y + 45}">${esc(name.length > 12 ? name.slice(0, 11) + "…" : name)}</text>`; }
+    svg += "</g>";
+  }
+  for (const w of wraps) {
+    const a = pos.get(w.under), t = pos.get(w.target); if (!a || !t) continue;
+    if (w.under === w.target) svg += `<path class="wrapline" marker-end="url(#arrow)" d="M${t.x - 18} ${t.y + 6} C${t.x - 55} ${t.y + 10} ${t.x - 45} ${t.y - 35} ${t.x - 15} ${t.y - 13}"/>`;
+    else { const dx = a.x < t.x ? -30 : 30; svg += `<path class="wrapline" marker-end="url(#arrow)" d="M${a.x} ${a.y - 18} Q${(a.x + t.x) / 2 + dx} ${(a.y + t.y) / 2 - 10} ${t.x + (a.x < t.x ? -17 : 17)} ${t.y + 4}"/>`; }
+  }
+  return svg + "</svg>";
+}
+function renderTree() {
+  if (!C) { set("treeSvg", '<div class="bad">Controller unavailable.</div>'); return; }
+  options("treeBranch", branches().map(b => [b, b]));
+  const b = $("treeBranch").value, info = C.branches[b];
+  options("treeOp", [["live", `Live tree (key v${info.key_version})`], ...info.ops.slice().reverse().map(o => [String(o.key_version), `v${o.key_version}: ${o.type === "join" ? "added" : "revoked"} ${o.device}`])]);
+  if (selOp !== "live" && !currentOpMeta()) { selOp = "live"; opData = null; }
+  $("treeOp").value = selOp;
+  const showing = selOp !== "live" && opData && opData.branch === b && String(opData.key_version) === selOp;
+  $("stepRow").hidden = !showing; $("pkgCard").hidden = !showing;
+  document.querySelectorAll(".step").forEach(x => x.classList.toggle("on", +x.dataset.step === step));
+  let nodes = info.tree, classes = new Map(), wraps = [], text = "";
+  if (showing) {
+    const op = opData, join = op.type === "join", changed = new Set(op.changed);
+    nodes = step === 1 ? op.before : op.after;
+    const leafId = (list, m) => (list.find(n => n.member === m) || {}).id;
+    if (step <= 2) changed.forEach(i => classes.set(i, "changed"));
+    if (!join && step <= 3) { const id = leafId(op.before, op.device); if (id) classes.set(id, "gone"); }
+    if (join && step >= 2) op.unicast.forEach(m => { const id = leafId(op.after, m); if (id) classes.set(id, "private"); });
+    if (step === 3) { wraps = op.wraps; changed.forEach(i => { if (!classes.has(i)) classes.set(i, "changed"); }); }
+    const rk = S.rekeys.find(r => r.branch === b && r.key_version === op.key_version);
+    if (step === 4) for (const m of op.members) { const id = leafId(op.after, m); if (id) classes.set(id, rk && m in rk.applied ? "applied" : "pending"); }
+    text = [
+      join ? `Step 1: ${op.device} is joining. These keys sit above its leaf, so they must change (tree shown before the change).`
+           : `Step 1: ${op.device} is leaving. It knew every key from its leaf to the root (tree shown before the change).`,
+      `Step 2: the controller generated fresh random keys for node(s) ${op.changed.join(", ")}. New fingerprints are shown.`,
+      join ? `Step 3: one broadcast; each new key is encrypted under that node's old key (loops), which the newcomer never had. ${op.unicast.length ? op.unicast.join(" and ") + " receive their path keys privately." : ""}`
+           : `Step 3: one broadcast with ${op.wraps.length} ciphertext(s). An arrow from X to Y means "new key Y, encrypted under key X". ${op.device} holds none of those keys.`,
+      rk ? `Step 4: ${Object.keys(rk.applied).length} of ${op.members.length} members updated${rk.convergence_ms !== null ? ` in ${rk.convergence_ms} ms` : ""}.` : "Step 4: timing for this change is no longer available.",
+    ][step - 1];
+    set("pkg", `<table><tr><th>New key for node</th><th>Encrypted under node</th><th>Which key</th></tr>${op.wraps.map(w => `<tr><td>${w.target}</td><td>${w.under}</td><td>${w.under_kind}</td></tr>`).join("") || '<tr><td colspan="3">nothing broadcast</td></tr>'}</table>${op.unicast.length ? `<div>Sent privately (under each session key) to: <b>${esc(op.unicast.join(", "))}</b> — if not yet onboarded, right after onboarding.</div>` : ""}`);
+  } else {
+    if (selDevice && info.members.includes(selDevice)) pathOf(nodes, selDevice).forEach(i => classes.set(i, "path"));
+    text = `Live tree: ${info.members.length} members. Each member knows only the keys from its own leaf up to node 1. Node 1 is the branch key that topic keys are derived from.`;
+  }
+  set("treeText", esc(text));
+  set("treeSvg", drawTree(nodes, classes, wraps));
+  // node detail (always about the live tree)
+  const n = info.tree.find(x => x.id === selNode);
+  if (n) {
+    const below = [];
+    (function walk(id) { const m = info.tree.find(x => x.id === id); if (!m) return; if (m.member) below.push(m.member); if (m.left !== null) { walk(m.left); walk(m.right); } })(n.id);
+    const kind = n.id === 1 ? "Root: the branch key" : n.left === null ? (n.member ? "Leaf: one member's own key" : "Empty leaf (free slot)") : "Internal node: group key for the members below";
+    set("nodeInfo", `<div><b>Node ${n.id}</b> · ${kind}</div><div>Fingerprint <code>${n.fp}</code></div>
+      <div>Known by: ${esc(below.join(", ") || "nobody (only the controller)")}</div>
+      ${n.member ? `<div class="row" style="margin-top:8px"><button class="danger" data-revoke="${esc(n.member)}" data-branch="${esc(b)}" ${info.members.length <= 2 ? "disabled" : ""}>Revoke ${esc(n.member)}</button><button data-device="${esc(n.member)}">Device details</button></div>${info.members.length <= 2 ? '<div class="warn">A tree needs at least 2 members.</div>' : ""}` : ""}`);
+  } else set("nodeInfo", "Click a node in the tree. Click a member leaf to revoke it.");
+  set("joinList", S.devices.filter(d => !info.members.includes(d.id)).map(d => `<option value="${esc(d.id)}">`).join(""));
+}
+async function openOp(branch, version) {
+  stopPlay(); showTab("tree");
+  C = await getJson("/api/controller").catch(() => C);   // must already contain the change we are opening
+  if (!C) return;
+  options("treeBranch", branches().map(x => [x, x])); $("treeBranch").value = branch;
+  selOp = String(version); step = 1; selNode = null; await loadOp(); render();
+}
+
+// ---------------------------------------------------------------- devices
+function renderDevices() {
+  const q = $("devSearch").value.toLowerCase(), f = $("devFilter").value;
+  const list = S.devices.filter(d => d.id.toLowerCase().includes(q) && (!f || status(d) === f)).sort((a, b) => a.id.localeCompare(b.id, undefined, {numeric:true}));
+  set("devCount", `${list.length} of ${S.devices.length}`);
+  set("devTable", `<table><tr><th>Device</th><th>State</th><th>Role</th><th>Key versions</th><th>Accepted</th><th>Rejected</th></tr>${list.map(d =>
+    `<tr class="pick ${d.id === selDevice ? "sel" : ""}" data-device="${esc(d.id)}"><td><b>${esc(d.id)}</b></td><td>${statusTag(status(d))}</td><td>${role(d)}</td><td>${Object.entries(d.branches).map(([b, k]) => `${esc(b.split("/").pop())} v${k.key_version}`).join(", ") || "–"}</td><td>${d.counts.decrypt_ok || 0}</td><td>${d.counts.decrypt_reject || 0}</td></tr>`).join("")}</table>`);
+  const d = device(selDevice);
+  if (!d) { set("devDetail", "Click a device to see its keys, onboarding steps and history."); return; }
+  const stepNames = [["connected","Connected"],["requested","Signed request"],["verified","Controller verified"],["session","Session key"],["keys","Path keys"],["acked","Acknowledged"]];
+  const t0 = d.steps.connected;
+  const keys = Object.entries(d.branches).map(([b, k]) => {
+    const live = C && C.branches[b]; const liveById = new Map((live ? live.tree : []).map(n => [String(n.id), n.fp]));
+    const member = live && live.members.includes(d.id);
+    return `<h3><code>${esc(b)}</code> — holds v${k.key_version}, current v${live ? live.key_version : "?"} ${member ? "" : '<span class="bad">(not a member)</span>'}</h3>
+      <table><tr><th>Node</th><th>Held fingerprint</th><th></th></tr>${Object.entries(k.path).sort((x, y) => y[0] - x[0]).map(([n, fp]) => `<tr><td>${n}${n === "1" ? " (root)" : ""}</td><td><code>${fp}</code></td><td>${liveById.get(n) === fp ? '<span class="ok">current</span>' : '<span class="bad">outdated</span>'}</td></tr>`).join("")}</table>`;
+  }).join("");
+  const mine = memberOf(d.id), others = branches().filter(b => !mine.includes(b));
+  const rejects = Object.entries(d.counts).filter(([k]) => k.startsWith("reject:")).map(([k, v]) => `<tr><td>${k.slice(7)}</td><td>${v}</td><td class="wrap">${esc(REASONS[k.slice(7)] || "")}</td></tr>`).join("");
+  set("devDetail", `<h2>${esc(d.id)} ${statusTag(status(d))}</h2>
+    <div>${role(d)}${d.topic ? ` · publishes <code>${esc(d.topic)}</code>` : ""}</div>
+    <div class="mut">Network: ${esc(d.netem)}</div>
+    <div class="row" style="margin-top:8px">
+      ${d.offline ? `<button class="primary" data-cmd="online">Bring online</button>` : `<button data-cmd="offline">Take offline</button>`}
+      <button data-cmd="restart">Restart</button>
+      ${mine.map(b => `<button class="danger" data-revoke="${esc(d.id)}" data-branch="${esc(b)}" ${C.branches[b].members.length <= 2 ? "disabled" : ""}>Revoke from ${esc(b.split("/").slice(-1)[0])}</button>`).join("")}
+      ${others.map(b => `<button data-add="${esc(d.id)}" data-branch="${esc(b)}">Add to ${esc(b.split("/").slice(-1)[0])}</button>`).join("")}
+    </div>
+    <h3>Onboarding</h3><div class="steps">${stepNames.map(([k, l]) => `<div class="${d.steps[k] ? "done" : ""}">${l}<br><span class="mut">${d.steps[k] && t0 ? "+" + Math.max(0, (d.steps[k] - t0) * 1000).toFixed(0) + " ms" : "–"}</span></div>`).join("")}</div>
+    ${keys || '<h3>Keys</h3><div class="mut">No branch keys held.</div>'}
+    <h3>Messages</h3><div>published ${d.counts.published || 0} · accepted ${d.counts.decrypt_ok || 0} · rejected ${d.counts.decrypt_reject || 0}</div>
+    ${rejects ? `<table><tr><th>Reason</th><th>Count</th><th>Meaning</th></tr>${rejects}</table>` : ""}
+    <h3>Timeline</h3><div class="log">${esc(S.history.slice().reverse().map(e => `${clock(e.ts)}  ${describe(e)}`).join("\n") || "no events yet")}</div>`);
+}
+
+// ---------------------------------------------------------------- messages
+function renderMessages() {
+  set("wire", `<table><tr><th>Topic</th><th>Key v</th><th>Bytes</th><th>Broker sees (ciphertext)</th><th>Authorised device reads</th></tr>${S.wire.slice().reverse().map(w => {
+    const readers = Object.entries(w.readers);
+    return `<tr><td><code>${esc(w.topic)}</code></td><td>${fmt(esc(w.version))}</td><td>${w.bytes}</td><td><code>${esc(w.ciphertext)}…</code></td><td>${readers.length ? `<code>${esc(readers[0][1])}</code> <span class="mut">by ${esc(readers.map(r => r[0]).join(", "))}</span>` : '<span class="mut">no sample</span>'}</td></tr>`; }).join("")}</table>`);
+  set("boot", `<table><tr><th>Time</th><th>Topic</th><th>Bytes</th></tr>${S.bootstrap.slice().reverse().map(m => `<tr><td>${clock(m.ts)}</td><td><code>${esc(m.topic)}</code></td><td>${m.bytes}</td></tr>`).join("") || '<tr><td colspan="3" class="mut">no key traffic since the page data started</td></tr>'}</table>`);
+}
+const MAX_SIDE = 14;
+function flowLists() {
+  const all = S ? S.devices.slice().sort((a, b) => a.id.localeCompare(b.id, undefined, {numeric:true})) : [];
+  return [all.filter(d => d.publishes), all.filter(d => d.subscribes)];
+}
+function addParticles(fresh) {
+  if (tab !== "messages" || document.hidden) return;
+  const now = performance.now();
+  for (const e of fresh) {
+    let p = null;
+    if (e.kind === "published") p = {from:["pub", e.source], to:["mid"], color:"--acc", delay:0};
+    else if (e.kind === "decrypt_ok") p = {from:["mid"], to:["sub", e.source], color:"--ok", delay:450};
+    else if (e.kind === "decrypt_reject") p = {from:["mid"], to:["sub", e.source], color:"--bad", delay:450};
+    else if (e.kind === "attack") p = {from:["atk"], to:["mid"], color:"--alt", delay:0};
+    if (p && particles.length < 150) { p.start = now + p.delay + Math.random() * 600; particles.push(p); }
+  }
+}
+function sizeCanvas(c) {
+  const r = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * r) || c.height !== Math.round(h * r)) { c.width = Math.round(w * r); c.height = Math.round(h * r); }
+  const g = c.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); return [g, w, h];
+}
+function drawFlow(now) {
+  requestAnimationFrame(drawFlow);
+  if (tab !== "messages" || !S) return;
+  const [g, w, h] = sizeCanvas($("flow")); if (!w) return;
+  g.clearRect(0, 0, w, h); g.font = "12px system-ui";
+  const [pubs, subs] = flowLists(), side = Math.min(130, w * .25);
+  const place = (list, i) => 24 + (h - 48) * (list.length <= 1 ? .5 : i / (Math.min(list.length, MAX_SIDE) - 1));
+  const point = ([kind, id]) => {
+    if (kind === "mid") return [w / 2, h / 2];
+    if (kind === "atk") return [w / 2, h - 30];
+    const list = kind === "pub" ? pubs : subs, i = list.findIndex(d => d.id === id);
+    return i < 0 || i >= MAX_SIDE ? null : [kind === "pub" ? side : w - side, place(list, i)];
+  };
+  const box = (x, y, label, color, align) => {
+    g.fillStyle = css(color); g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
+    g.fillStyle = css("--ink"); g.textAlign = align; g.fillText(label, align === "right" ? x - 12 : align === "left" ? x + 12 : x, align === "center" ? y + 24 : y + 4);
+  };
+  g.strokeStyle = css("--line");
+  [[pubs, "pub"], [subs, "sub"]].forEach(([list, kind]) => list.slice(0, MAX_SIDE).forEach(d => { const [x, y] = point([kind, d.id]); g.beginPath(); g.moveTo(x, y); g.lineTo(w / 2, h / 2); g.stroke(); }));
+  pubs.slice(0, MAX_SIDE).forEach(d => box(...point(["pub", d.id]), d.id, d.offline ? "--mute" : "--acc", "right"));
+  subs.slice(0, MAX_SIDE).forEach(d => box(...point(["sub", d.id]), d.id, d.offline ? "--mute" : status(d) === "active" ? "--ok" : "--warn", "left"));
+  g.fillStyle = css("--mute"); g.textAlign = "center";
+  if (pubs.length > MAX_SIDE) g.fillText(`+${pubs.length - MAX_SIDE} more`, side, h - 4);
+  if (subs.length > MAX_SIDE) g.fillText(`+${subs.length - MAX_SIDE} more`, w - side, h - 4);
+  box(w / 2, h / 2, "broker (untrusted)", "--mute", "center"); box(w / 2, h - 30, "attacker", "--alt", "center");
+  particles = particles.filter(p => now - p.start < 900);
+  for (const p of particles) {
+    const t = (now - p.start) / 900, a = point(p.from), b = point(p.to);
+    if (t < 0 || !a || !b) continue;
+    g.fillStyle = css(p.color); g.beginPath(); g.arc(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, p.color === "--alt" ? 7 : 4, 0, 7); g.fill();
+  }
+}
+
+// ---------------------------------------------------------------- charts
+function chart(id, {labels, series, bars, log, empty}) {
+  const [g, w, h] = sizeCanvas($(id)); if (!w) return;
+  g.fillStyle = css("--card"); g.fillRect(0, 0, w, h); g.font = "11px system-ui";
+  const values = series.flatMap(s => s.data).filter(v => v !== null && v !== undefined);
+  if (!values.length) { g.fillStyle = css("--mute"); g.textAlign = "center"; g.fillText(empty || "no data yet", w / 2, h / 2); return; }
+  const L = 46, R = 8, T = 22, B = 42, pw = w - L - R, ph = h - T - B;
+  const top = Math.max(...values, 1);
+  const rough = top / 4, mag = Math.pow(10, Math.floor(Math.log10(rough))), unit = [1, 2, 5, 10].find(m => m * mag >= rough) * mag;
+  const tick = top >= 4 ? unit : Math.max(unit, .5), axis = Math.ceil(top / tick) * tick;     // round axis values
+  const scale = v => log ? Math.log10(Math.max(v, 1)) / Math.log10(Math.max(top, 10)) : v / axis;
+  const Y = v => T + ph - ph * scale(v);
+  g.strokeStyle = css("--line"); g.fillStyle = css("--mute"); g.textAlign = "right";
+  const marks = log ? [1, 10, 100, 1000].filter(v => v <= Math.max(top, 10)) : Array.from({length:Math.round(axis / tick) + 1}, (_, i) => i * tick);
+  for (const v of marks) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(w - R, Y(v)); g.stroke(); g.fillText(+v.toFixed(2), L - 5, Y(v) + 3); }
+  const n = labels.length, X = i => bars ? L + pw * (i + .5) / n : L + pw * (n === 1 ? .5 : i / (n - 1));
+  series.forEach((s, k) => {
+    g.fillStyle = g.strokeStyle = css(s.color);
+    if (bars) { const bw = Math.min(26, pw / n / (series.length + .5)); s.data.forEach((v, i) => { if (v !== null) g.fillRect(X(i) - bw * series.length / 2 + k * bw, Y(v), Math.max(bw - 1, 1), T + ph - Y(v)); }); }
+    else {                                   // line across gaps, with a dot on every measured point
+      g.lineWidth = 2; g.beginPath(); let pen = false;
+      s.data.forEach((v, i) => { if (v === null) return; pen ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v)); pen = true; }); g.stroke(); g.lineWidth = 1;
+      s.data.forEach((v, i) => { if (v !== null) { g.beginPath(); g.arc(X(i), Y(v), 2.5, 0, 7); g.fill(); } });
+    }
+  });
+  g.fillStyle = css("--mute"); g.textAlign = "center";
+  const every = Math.max(1, Math.ceil(n / Math.max(1, Math.floor(pw / 55))));
+  labels.forEach((l, i) => { if (i % every === 0) g.fillText(l, X(i), h - B + 15); });
+  let x = L; g.textAlign = "left";
+  series.forEach(s => { g.fillStyle = css(s.color); g.fillRect(x, h - 14, 10, 10); g.fillStyle = css("--ink"); g.fillText(s.name, x + 14, h - 5); x += 30 + g.measureText(s.name).width; });
+}
+function renderCharts() {
+  options("expBranch", branches().map(b => [b, b]));
+  const x = S.experiment;
+  set("expStatus", esc(`${x.running ? "Running" : "Status"}: ${x.message}${x.total ? ` (${x.done}/${x.total})` : ""}`));
+  const r = S.rekeys.slice(-20), labels = r.map(k => `${k.type === "join" ? "+" : "−"}v${k.key_version}`);
+  chart("cMsgs", {labels, bars:true, empty:"revoke or add a member to fill this", series:[{name:"LKH (broadcast + private)", color:"--acc", data:r.map(k => k.lkh_messages + k.private_messages)}, {name:"one per member", color:"--alt", data:r.map(k => k.unicast_messages)}]});
+  chart("cConv", {labels, bars:true, empty:"no completed key change yet", series:[{name:"ms", color:"--acc", data:r.map(k => k.convergence_ms)}]});
+  // 5-second averages, so a 2 s publish interval does not look like a saw-tooth
+  const bins = []; for (let i = 0; i + 5 <= S.series.length; i += 5) bins.push(S.series.slice(i, i + 5));
+  const ago = bins.map((_, i) => `-${(bins.length - i) * 5}s`), mean = b => { const l = b.filter(p => p.lat !== null); return l.length ? l.reduce((a, p) => a + p.lat, 0) / l.length : null; };
+  chart("cRate", {labels:ago, series:[{name:"accepted per second", color:"--ok", data:bins.map(b => b.reduce((a, p) => a + p.ok, 0) / 5)}, {name:"rejected per second", color:"--bad", data:bins.map(b => b.reduce((a, p) => a + p.rej, 0) / 5)}]});
+  chart("cLat", {labels:ago, series:[{name:"mean latency", color:"--acc", data:bins.map(mean)}]});
+  chart("cScale", {labels:(scaling || []).map(s => s.n), bars:true, log:true, empty:"press Compute", series:[{name:"LKH on revoke", color:"--acc", data:(scaling || []).map(s => s.lkh_revoke)}, {name:"LKH on join", color:"--vio", data:(scaling || []).map(s => s.lkh_join)}, {name:"one per member", color:"--alt", data:(scaling || []).map(s => s.unicast_revoke)}]});
+  if (scaling) set("scaleTable", `<table><tr><th>Members</th><th>LKH revoke</th><th>One-per-member</th><th>LKH join</th><th>Revoke package bytes</th></tr>${scaling.map(s => `<tr><td>${s.n}</td><td>${s.lkh_revoke}</td><td>${s.unicast_revoke}</td><td>${s.lkh_join}</td><td>${s.revoke_bytes}</td></tr>`).join("")}</table><div class="mut">Logarithmic vertical axis.</div>`);
+}
+
+// ---------------------------------------------------------------- network & attacks
+function renderNetwork() {
+  const topics = attackerState ? attackerState.topics_seen : [];
+  options("atkTopic", [["", "first captured topic"], ...topics.map(t => [t, t])]);
+  set("atkInfo", attackerState ? `Captured ${attackerState.sniffed_packets} packets. The attacker has no keys; every attack should be rejected.` : "Attacker unavailable.");
+  const r = Object.entries(S.reject_reasons);
+  set("rejects", r.length ? `<table><tr><th>Reason</th><th>Count</th><th>Meaning</th></tr>${r.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td><td class="wrap">${esc(REASONS[k] || "")}</td></tr>`).join("")}</table>` : '<div class="mut">none yet</div>');
+  options("netTarget", [["controller", "controller"], ...S.devices.map(d => d.id).sort().map(i => [i, i]), ["all", "everything (devices + controller)"]]);
+  const changed = [["controller", S.controller_netem], ...S.devices.map(d => [d.id, d.netem])].filter(([, v]) => v !== "cleared");
+  set("netState", `<h3>Active settings</h3>${changed.length ? `<table>${changed.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="wrap">${esc(v)}</td></tr>`).join("")}</table>` : '<div class="mut">none</div>'}`);
+}
+
+// ---------------------------------------------------------------- loop & events
+function render() {
+  if (!S) return;
+  renderHeader();
+  ({overview:renderOverview, tree:renderTree, devices:renderDevices, messages:renderMessages, charts:renderCharts, network:renderNetwork})[tab]();
+}
+let busy = false, again = false;
+async function tick() {
+  if (busy) { again = true; return; }
+  busy = true;
+  try {
+    const query = () => `/api/state?since=${since}${selDevice ? "&device=" + encodeURIComponent(selDevice) : ""}`;
+    let state = await getJson(query());
+    if (state.run_id !== runId) {   // first load, reset or dashboard restart
+      const first = runId === null; runId = state.run_id; C = null; events = []; particles = []; since = 0; selOp = "live"; opData = null; selNode = null; cache.delete("log");
+      state = await getJson(query()); if (!first) selDevice = null;
+    }
+    const fresh = state.events; if (fresh.length) since = fresh[fresh.length - 1].id;
+    events = events.concat(fresh).slice(-1500); S = state;
+    addParticles(fresh.slice(-80));
+    const fetched = await getJson("/api/controller").catch(() => null);
+    const older = fetched && C && state.run_id === runId && Object.entries(fetched.branches).some(([b, i]) => C.branches[b] && i.key_version < C.branches[b].key_version);
+    if (!older) C = fetched;
+    if (tab === "network" && ticks++ % 2 === 0 || tab === "network" && !attackerState) attackerState = await getJson("/api/attacker").catch(() => null);
+    if (tab === "tree" && C) await loadOp();
+    $("live").classList.add("on"); $("liveText").textContent = "live " + new Date().toLocaleTimeString();
+    render();
+  } catch (e) { $("live").classList.remove("on"); $("liveText").textContent = "disconnected – retrying"; console.warn(e); }
+  finally { busy = false; if (again) { again = false; setTimeout(tick, 0); } }
+}
+function showTab(name) {
+  tab = name;
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll("main section").forEach(s => s.hidden = s.id !== "tab-" + name);
+  render(); tick();
+}
+function revoke(id, branch) {
+  selOp = "live"; opData = null;
+  post("/api/revoke", {device_id:id, branch}, o => `Revoked ${id}: ${o.lkh_messages} broadcast ciphertext(s) instead of ${o.unicast_messages}.`)
+    .then(o => { if (o && tab === "tree") openOp(branch, o.key_version); });
+}
+function join(id, branch, joinRole) {
+  return post("/api/join", {device_id:id, branch, role:joinRole}, o => `Added ${id} to ${branch} (key v${o.key_version}).`)
+    .then(o => { if (o && tab === "tree") openOp(branch, o.key_version); return o; });
+}
+function stopPlay() { clearInterval(playTimer); playTimer = null; }
+
+// pointerdown (not click) so that a refresh between press and release cannot swallow the action
+document.addEventListener("pointerdown", ev => {
+  if (ev.button !== 0) return;
+  const el = ev.target.closest("[data-node],[data-open-op],[data-revoke],[data-add],[data-cmd],[data-device]");
+  if (!el || el.disabled) return;
+  const d = el.dataset;
+  if (d.revoke) revoke(d.revoke, d.branch);
+  else if (d.add) join(d.add, d.branch);
+  else if (d.cmd) post("/api/device", {device_id:selDevice, cmd:d.cmd}, `Sent "${d.cmd}" to ${selDevice}.`);
+  else if (d.node) { selNode = +d.node; const b = $("treeBranch").value; const n = C.branches[b].tree.find(x => x.id === selNode); selDevice = n && n.member || selDevice; selOp = "live"; opData = null; stopPlay(); render(); }
+  else if (d.openOp) openOp(d.branch, d.openOp);
+  else if (d.device) { ev.preventDefault(); selDevice = d.device; showTab("devices"); }
+});
+document.addEventListener("click", ev => {
+  const el = ev.target.closest("button, a[data-device]"); if (!el) return;
+  if (el.tagName === "A") { ev.preventDefault(); return; }
+  const d = el.dataset;
+  if (d.tab) showTab(d.tab);
+  else if (d.step) { stopPlay(); step = +d.step; render(); }
+  else if (d.attack) post("/api/attack", {attack:d.attack, topic:$("atkTopic").value || null}, o => `Attacker sent "${o.attack}" on ${o.topic}.`);
+  else if (d.png) { const a = document.createElement("a"); a.href = $(d.png).toDataURL("image/png"); a.download = d.png.slice(1) + ".png"; a.click(); }
+  else if (d.act === "reset") {
+    // two-click confirmation
+    if (!el.dataset.armed) { el.dataset.armed = 1; el.textContent = "Click again to confirm reset"; setTimeout(() => { delete el.dataset.armed; el.textContent = "Reset simulation"; }, 3500); return; }
+    delete el.dataset.armed; el.textContent = "Reset simulation"; stopPlay();
+    post("/api/reset", {}, "Simulation reset. Devices are onboarding again.");
+  } else if (d.act === "play") { stopPlay(); step = 1; render(); playTimer = setInterval(() => { if (step >= 4) return stopPlay(); step++; render(); }, 2500); }
+  else if (d.act === "join") {
+    const name = $("joinName").value.trim(); if (!name) return toast("Enter a device name first.", true);
+    join(name, $("treeBranch").value, $("joinRole").value).then(o => { if (o) $("joinName").value = ""; });
+  } else if (d.act === "expStart") post("/api/experiment", {branch:$("expBranch").value, count:+$("expCount").value, rejoin:$("expRejoin").checked}, "Experiment started.");
+  else if (d.act === "expStop") post("/api/experiment/stop", {}, "Stopping the experiment.");
+  else if (d.act === "scaling") { el.disabled = true; getJson("/api/scaling").then(s => { scaling = s; render(); }).catch(e => toast(e.message, true)).finally(() => el.disabled = false); }
+  else if (d.act === "netApply") post("/api/netem", {target:$("netTarget").value, delay_ms:+$("netDelay").value, loss_pct:+$("netLoss").value}, "Network setting sent.");
+  else if (d.act === "netClear") post("/api/netem", {target:$("netTarget").value, delay_ms:0, loss_pct:0}, "Clearing network setting.");
+});
+$("treeBranch").addEventListener("change", () => { selOp = "live"; opData = null; selNode = null; stopPlay(); render(); });
+$("treeOp").addEventListener("change", async e => { selOp = e.target.value; step = 1; stopPlay(); await loadOp(); render(); });
+["logDevice","logKind","logSearch","devSearch","devFilter"].forEach(i => $(i).addEventListener("input", render));
+$("netDelay").addEventListener("input", e => $("netDelayV").textContent = e.target.value + " ms");
+$("netLoss").addEventListener("input", e => $("netLossV").textContent = e.target.value + " %");
+setInterval(tick, 1000); tick(); requestAnimationFrame(drawFlow);
+</script>
+</body>
+</html>
