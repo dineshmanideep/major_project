@@ -59,6 +59,10 @@ static int load_config(const char *id, mp1_config *cfg) {
     if (load_key(path, cfg->secret_key, MP1_SIG_SK_LEN)) return -1;
     snprintf(path, sizeof(path), "%s/controller.pub", dir);
     if (load_key(path, cfg->controller_key, MP1_SIG_PK_LEN)) return -1;
+    snprintf(path, sizeof(path), "%s/operator.pub", dir);
+    if (load_key(path, cfg->operator_key, MP1_SIG_PK_LEN)) return -1;
+    snprintf(path, sizeof(path), "%s/events/%s.key", dir, id);
+    if (load_key(path, cfg->event_key, 32)) return -1;
 
     char *text = read_file(env_or("TOPOLOGY", "/config/topology.json"), NULL);
     cJSON *topology = text ? cJSON_Parse(text) : NULL;

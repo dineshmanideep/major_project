@@ -11,4 +11,4 @@ python3 "$here/use_c.py" "$@"
 docker build -f "$here/Dockerfile" --target device -t mp1-cdevice "$here/.."
 cd "$here/../docker_simulation"
 docker compose -f docker-compose.yml -f "$here/compose.c.yml" up -d --build
-echo "Dashboard: http://localhost:8000"
+echo "Login link:"; docker compose -f docker-compose.yml -f "$here/compose.c.yml" exec -T dashboard python -m sim.token

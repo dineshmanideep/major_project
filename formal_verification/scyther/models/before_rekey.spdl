@@ -1,0 +1,25 @@
+/* BEFORE the fix: unsigned rekey package, wrapped under a key the attacker knows. */
+usertype SessionKey, Label;
+const branch: Nonce;
+const oldroot: SessionKey;
+
+protocol BeforeRekey(C, M)
+{
+  role C
+  {
+    fresh version: Nonce;
+    fresh root: SessionKey;
+    send_1(C, M, version, {branch, version, root}oldroot);
+    claim_C1(C, Reachable);
+  }
+  role M
+  {
+    var version: Nonce;
+    var root: SessionKey;
+    recv_1(C, M, version, {branch, version, root}oldroot);
+    claim_M1(M, Alive);
+    claim_M2(M, Niagree);
+    claim_M3(M, Secret, root);
+    claim_M4(M, Reachable);
+  }
+}

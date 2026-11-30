@@ -1,0 +1,28 @@
+(* The device's signature names the controller it is meant for, as implemented.
+   A second controller exists whose key is in the attacker's hands, and the device
+   may be set up to talk to it. May the honest controller then believe the device
+   addressed it? *)
+free dev: bitstring.
+free skC, skD: skey [private].
+
+event DevRequest(pkey, bitstring, kempk).     (* controller the device meant *)
+event CtrlAccept(pkey, bitstring, kempk).
+
+query ch: bitstring, p: kempk; event(CtrlAccept(spk(skC), ch, p)) ==> event(DevRequest(spk(skC), ch, p)).
+query ch: bitstring, p: kempk; event(CtrlAccept(spk(skC), ch, p)).
+
+let Device(pkC: pkey) =
+    in(c, ch: bitstring);
+    new sk: kemsk; let pk = kpk(sk) in
+    event DevRequest(pkC, ch, pk);
+    out(c, (pk, ch, sign((tREQ, dev, pkC, ch, pk), skD))).
+
+let Controller =
+    new ch: bitstring; out(c, ch);
+    in(c, (pk: kempk, =ch, sg: bitstring));
+    if verify(sg, spk(skD), (tREQ, dev, spk(skC), ch, pk)) then event CtrlAccept(spk(skC), ch, pk).
+
+process
+    out(c, (spk(skC), spk(skD)));
+    new skOther: skey; out(c, skOther);
+    ( !Device(spk(skC)) | !Device(spk(skOther)) | !Controller )

@@ -135,6 +135,8 @@ static void protocol_task(void *arg) {
     config.interval_ms = MP1_INTERVAL_MS;
     memcpy(config.secret_key, mp1_secret_key, MP1_SIG_SK_LEN);
     memcpy(config.controller_key, mp1_controller_key, MP1_SIG_PK_LEN);
+    memcpy(config.operator_key, mp1_operator_key, MP1_SIG_PK_LEN);
+    memcpy(config.event_key, mp1_event_key, 32);
 
     mp1_transport transport = {publish, subscribe, status, NULL, NULL};
     char client_id[MP1_NAME_LEN + 8];

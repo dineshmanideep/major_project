@@ -1,0 +1,56 @@
+/* DIAGNOSTIC: the implemented onboarding without the hello message. */
+usertype SessionKey, Label;
+
+
+
+hashfunction kdf;
+const tHello, tRequest, tResponse, tUpdate, tAck: Label;
+
+protocol OnboardingNoHello(D, C)
+{
+  role D
+  {
+    fresh kemseed: Nonce;
+    var challenge: Nonce;
+    var ss: SessionKey;
+    var root: SessionKey;
+
+    recv_2(C, D, challenge);
+    send_3(D, C, D, challenge, pk(kemseed), {tRequest, D, C, challenge, pk(kemseed)}sk(D));
+    recv_4(C, D, challenge, {ss}pk(kemseed),
+           {tResponse, D, challenge, pk(kemseed), {ss}pk(kemseed)}sk(C));
+    recv_5(C, D, {tUpdate, D, root}kdf(ss, D, challenge));
+    send_6(D, C, {tAck, D}kdf(ss, D, challenge));
+
+    claim_D1(D, Secret, ss);
+    claim_D2(D, Secret, root);
+    claim_D3(D, Alive);
+    claim_D4(D, Weakagree);
+    claim_D5(D, Niagree);
+    claim_D6(D, Nisynch);
+    claim_D7(D, Reachable);
+  }
+  role C
+  {
+    var peerkey: Ticket;
+    fresh challenge: Nonce;
+    fresh ss: SessionKey;
+    fresh root: SessionKey;
+    var kemseed: Nonce;
+
+    send_2(C, D, challenge);
+    recv_3(D, C, D, challenge, pk(kemseed), {tRequest, D, C, challenge, pk(kemseed)}sk(D));
+    send_4(C, D, challenge, {ss}pk(kemseed),
+           {tResponse, D, challenge, pk(kemseed), {ss}pk(kemseed)}sk(C));
+    send_5(C, D, {tUpdate, D, root}kdf(ss, D, challenge));
+    recv_6(D, C, {tAck, D}kdf(ss, D, challenge));
+
+    claim_C1(C, Secret, ss);
+    claim_C2(C, Secret, root);
+    claim_C3(C, Alive);
+    claim_C4(C, Weakagree);
+    claim_C5(C, Niagree);
+    claim_C6(C, Nisynch);
+    claim_C7(C, Reachable);
+  }
+}

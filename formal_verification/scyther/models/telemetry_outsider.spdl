@@ -1,0 +1,28 @@
+/* Signed telemetry, attacker outside the group (group key unknown: k(P,S)). */
+usertype Label;
+const tMessage: Label;
+const topic: Nonce;
+hashfunction kdf;
+
+protocol Telemetry(P, S)
+{
+  role P
+  {
+    fresh seq, reading: Nonce;
+    send_1(P, S, seq, {reading}kdf(k(P,S), topic),
+           {tMessage, topic, P, seq, {reading}kdf(k(P,S), topic)}sk(P));
+    claim_P1(P, Secret, reading);
+    claim_P2(P, Reachable);
+  }
+  role S
+  {
+    var seq, reading: Nonce;
+    recv_1(P, S, seq, {reading}kdf(k(P,S), topic),
+           {tMessage, topic, P, seq, {reading}kdf(k(P,S), topic)}sk(P));
+    claim_S1(S, Secret, reading);
+    claim_S2(S, Alive);
+    claim_S3(S, Niagree);
+    claim_S4(S, Nisynch);
+    claim_S5(S, Reachable);
+  }
+}

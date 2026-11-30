@@ -1,0 +1,26 @@
+/* Refresh: new keys go to each member under its session key, never under old group
+   keys. The old root is public (stolen). */
+usertype SessionKey, Label;
+const tUpdate: Label;
+const oldroot: SessionKey;
+
+protocol Refresh(C, M)
+{
+  role C
+  {
+    fresh counter: Nonce;
+    fresh root: SessionKey;
+    send_1(C, M, counter, {tUpdate, M, counter, root}k(C,M));
+    claim_C1(C, Secret, root);
+    claim_C2(C, Reachable);
+  }
+  role M
+  {
+    var counter: Nonce;
+    var root: SessionKey;
+    recv_1(C, M, counter, {tUpdate, M, counter, root}k(C,M));
+    claim_M1(M, Secret, root);
+    claim_M2(M, Niagree);
+    claim_M3(M, Reachable);
+  }
+}

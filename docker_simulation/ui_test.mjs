@@ -1,7 +1,7 @@
 // Browser test of the dashboard with real mouse input (headless Chrome, Node >= 22).
 // Start a fresh default simulation first:
 //   docker compose down -v && docker compose up -d --build && sleep 15 && node ui_test.mjs
-import {spawn} from 'node:child_process';
+import {spawn, execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,9 @@ const PORT = 9333, MOTOR = 'factory/line3/motor';
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'mp1-chrome-'));
 const chrome = spawn(process.env.CHROME || 'google-chrome-stable', ['--headless=new', `--remote-debugging-port=${PORT}`,
   `--user-data-dir=${profile}`, '--window-size=1400,1000', '--no-first-run', 'about:blank'], {stdio: 'ignore'});
+const TOKEN = process.env.MP1_TOKEN || execFileSync('docker',
+  ['compose', 'exec', '-T', 'dashboard', 'python', '-m', 'sim.token', '--raw'],
+  {cwd: path.dirname(new URL(import.meta.url).pathname)}).toString().trim();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ws, id = 0, fails = 0, passes = 0;
 const pending = new Map(), errors = [];
@@ -42,6 +45,10 @@ try {
   };
   for (const m of ['Runtime.enable', 'Page.enable', 'Log.enable']) await send(m);
   await send('Page.navigate', {url: 'http://localhost:8000/'});
+  check('login page without a token', await waitFor(`document.body.innerText.includes('Operator login')`));
+  errors.length = 0;                       // the 401 of the login page is expected
+  await send('Page.navigate', {url: `http://localhost:8000/?token=${TOKEN}`});
+  check('token is removed from the address', await waitFor(`location.search === '' && !!document.querySelector('#branchCards')`));
   check('goes live', await waitFor(`document.querySelector('#live').classList.contains('on') && document.querySelectorAll('#branchCards .card').length===2`));
   await sleep(6000); await shot('1-overview');
 
@@ -97,6 +104,9 @@ try {
   await choose('#netTarget', 'oven-01'); await choose('#netDelay', '200'); await click('[data-act=netApply]');
   check('netem from UI', await waitFor(`document.querySelector('#netState').innerText.includes('delay 200 ms')`), await text('#netState'));
   await click('[data-act=netClear]'); check('netem clear', await waitFor(`document.querySelector('#netState').innerText.includes('none')`));
+
+  await click('[data-attack=fake_command]'); check('fake command reported ignored', await waitFor(`document.querySelector('#banner').innerText.includes('ignored a command')`), await text('#banner'));
+  await click('[data-attack=fake_event]'); check('forged event counted', await waitFor(`[...document.querySelectorAll('#kpi div')].some(d=>d.querySelector('span').textContent==='forged events dropped' && Number(d.querySelector('b').textContent)>0)`), await text('#kpi'));
 
   // messages
   await click('[data-tab=messages]'); await sleep(5000);

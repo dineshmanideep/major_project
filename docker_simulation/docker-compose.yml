@@ -17,7 +17,15 @@ services:
     command: python -m sim.provision
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-controller:/vol/controller
+      - keys-dashboard:/vol/dashboard
+      - keys-devicehost:/vol/devicehost
+      - keys-attacker:/vol/attacker
+      - keys-dev-motor-01:/vol/dev-motor-01
+      - keys-dev-oven-01:/vol/dev-oven-01
+      - keys-dev-gateway:/vol/dev-gateway
+      - keys-dev-dashboard:/vol/dev-dashboard
+      - keys-dev-vendor:/vol/dev-vendor
 
   controller:
     image: mp1sim:latest
@@ -26,9 +34,10 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-controller:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
-    ports: ["127.0.0.1:8080:8080"]
     depends_on:
       mosquitto: {condition: service_healthy}
       provision: {condition: service_completed_successfully}
@@ -44,11 +53,14 @@ services:
     command: python -m sim.attacker
     environment:
       BROKER_HOST: mosquitto
-    ports: ["127.0.0.1:8081:8081"]
     volumes:
       - ./topology.json:/config/topology.json:ro
+      - keys-attacker:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     depends_on:
       mosquitto: {condition: service_healthy}
+      provision: {condition: service_completed_successfully}
 
   dashboard:
     image: mp1sim:latest
@@ -58,8 +70,12 @@ services:
     ports: ["127.0.0.1:8000:8000"]
     volumes:
       - ./topology.json:/config/topology.json:ro
+      - keys-dashboard:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     depends_on:
       mosquitto: {condition: service_healthy}
+      provision: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/api/health')"]
       interval: 3s
@@ -73,7 +89,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-devicehost:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       controller: {condition: service_healthy}
@@ -85,7 +103,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-dev-motor-01:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       mosquitto: {condition: service_healthy}
@@ -99,7 +119,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-dev-oven-01:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       mosquitto: {condition: service_healthy}
@@ -113,7 +135,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-dev-gateway:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       mosquitto: {condition: service_healthy}
@@ -127,7 +151,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-dev-dashboard:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       mosquitto: {condition: service_healthy}
@@ -141,7 +167,9 @@ services:
       BROKER_HOST: mosquitto
     volumes:
       - ./topology.json:/config/topology.json:ro
-      - provision:/provision
+      - keys-dev-vendor:/provision:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]  # lets the dashboard add delay/loss with tc
     depends_on:
       mosquitto: {condition: service_healthy}
@@ -149,4 +177,12 @@ services:
       controller: {condition: service_healthy}
 
 volumes:
-  provision:
+  keys-controller:
+  keys-dashboard:
+  keys-devicehost:
+  keys-attacker:
+  keys-dev-motor-01:
+  keys-dev-oven-01:
+  keys-dev-gateway:
+  keys-dev-dashboard:
+  keys-dev-vendor:

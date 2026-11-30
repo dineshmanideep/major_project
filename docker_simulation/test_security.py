@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from collections import deque
 from pathlib import Path
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 _TMP = tempfile.TemporaryDirectory()
+_LAST_ISSUED = [0]
 os.environ["PROVISION_DIR"] = _TMP.name
 os.environ["DASHBOARD_URL"] = "http://127.0.0.1:1"
 
@@ -26,7 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 from paho.mqtt.client import topic_matches_sub  # noqa: E402
 
 import generate  # noqa: E402
-from sim import common  # noqa: E402
+from sim import common, provision  # noqa: E402
 from sim.controller import Controller  # noqa: E402
 from sim.device import Device  # noqa: E402
 from src import pq_auth  # noqa: E402
@@ -35,6 +37,27 @@ from src.message_envelope import encrypt_payload, serialise_envelope  # noqa: E4
 
 MOTOR, OVEN = "factory/line3/motor", "factory/line3/oven"
 SPEED = f"{MOTOR}/speed"
+
+
+def provision_all(topology):
+    """All key volumes mapped to one directory (the broker and processes are simulated)."""
+    provision.provision(topology, lambda name: Path(_TMP.name))
+
+
+def new_identity(name):
+    """Identity and event key for a device added during a test; returns the public key in base64."""
+    directory = Path(_TMP.name)
+    public = common.save_identity(directory / "devices", name)
+    master = (directory / "events" / "master.key").read_bytes()
+    (directory / "events" / f"{name}.key").write_bytes(common.derive_event_key(master, name))
+    return base64.b64encode(public).decode()
+
+
+def control(target, command):
+    """A genuine, operator-signed simulation command."""
+    _LAST_ISSUED[0] = max(_LAST_ISSUED[0] + 1, int(time.time() * 1000))
+    secret = (Path(_TMP.name) / "operator.key").read_bytes()
+    return f"_sim/control/{target}", common.sign_control(secret, target, command, _LAST_ISSUED[0]).encode()
 
 
 class FakeClient:
@@ -54,6 +77,7 @@ class Bus:
 
     def __init__(self):
         self.queue, self.log, self.events, self.nodes = deque(), [], [], []
+        self.queue_log = []
         self.blocked = lambda topic: False
 
     def add(self, node):
@@ -65,8 +89,9 @@ class Bus:
     def pump(self):
         while self.queue:
             topic, payload = self.queue.popleft()
+            self.queue_log.append((topic, payload))
             if topic.startswith("_sim/events/"):
-                self.events.append(json.loads(payload))
+                self.events.append(json.loads(json.loads(payload)["body"]))
                 continue
             self.log.append((topic, payload))
             if self.blocked(topic):
@@ -85,10 +110,7 @@ class Bus:
 class SecurityTests(unittest.TestCase):
     def setUp(self):
         self.topology = generate.factory()
-        directory = Path(_TMP.name)
-        common.save_identity(directory, "controller")
-        for device_id in self.topology["devices"]:
-            common.save_identity(directory / "devices", device_id)
+        provision_all(self.topology)
         self.bus = Bus()
         self.controller = Controller(self.topology)
         self.bus.add(self.controller)
@@ -145,7 +167,9 @@ class SecurityTests(unittest.TestCase):
 
     def test_forged_onboarding_request_is_refused(self):
         _, attacker_key = pq_auth.generate_keypair()
-        self.send("_bootstrap/vendor/onboarding-hello", b'{"v":2,"device_id":"vendor"}')
+        self.dev["vendor"].session = None
+        self.dev["vendor"]._send_hello()
+        self.bus.pump()
         challenge = json.loads(self.bus.recorded("vendor/onboarding-challenge")[-1][1])["challenge"]
         signed = {"device_id": "vendor", "challenge": challenge, "kem_public_key": base64.b64encode(b"x" * 800).decode()}
         before = self.controller.sessions["vendor"]
@@ -238,11 +262,106 @@ class SecurityTests(unittest.TestCase):
         self.send(SPEED, serialise_envelope(stranger))
         self.assertTrue(self.rejects("vendor", "unknown_sender"))
 
+    # --------------------------------------------- management plane / controller
+    def test_unsigned_or_replayed_hello_gets_no_challenge(self):
+        topic, hello = self.bus.recorded("vendor/onboarding-hello")[0]
+        count = len(self.bus.recorded("vendor/onboarding-challenge"))
+        for forged in (hello, b'{"v":2,"device_id":"vendor"}',
+                       json.dumps({**json.loads(hello), "issued": 2**52}).encode()):
+            self.send(topic, forged)
+        self.assertEqual(len(self.bus.recorded("vendor/onboarding-challenge")), count)
+
+    def test_hello_flood_cannot_block_onboarding(self):
+        topic, old_hello = self.bus.recorded("vendor/onboarding-hello")[0]
+
+        def flood(published):       # attacker floods while the device is onboarding
+            if published.endswith("vendor/onboarding-challenge"):
+                for _ in range(20):
+                    self.controller._handle_hello("vendor", old_hello)
+                    self.controller._handle_hello("vendor", b'{"device_id":"vendor","issued":1,"signature":"AA=="}')
+            return False
+
+        self.bus.blocked = flood
+        self.dev["vendor"].restart()
+        self.bus.pump()
+        self.assertIsNotNone(self.dev["vendor"].session)
+
+    def test_onboarding_meant_for_another_controller_is_refused(self):
+        """Found by Scyther: the device's signatures must say which controller they are for."""
+        device = self.dev["vendor"]
+        other_public, _ = pq_auth.generate_keypair()
+        before_session = self.controller.sessions["vendor"]
+        challenges = len(self.bus.recorded("vendor/onboarding-challenge"))
+        genuine = device.controller_id
+        device.controller_id = pq_auth.key_id(other_public)       # the device is talking to someone else
+        device.session = None
+        device._send_hello()                                       # relayed to the real controller
+        self.bus.pump()
+        self.assertEqual(len(self.bus.recorded("vendor/onboarding-challenge")), challenges)
+        device.controller_id = genuine
+        self.bus.blocked = lambda t: t.endswith("vendor/onboarding-challenge")
+        device._send_hello()
+        self.bus.pump()
+        self.bus.blocked = lambda t: False
+        challenge = self.bus.recorded("vendor/onboarding-challenge")[-1][1]
+        device.controller_id = pq_auth.key_id(other_public)       # relayed challenge, request for the other one
+        device._handle_challenge(challenge)
+        self.bus.pump()
+        self.assertEqual(self.controller.sessions["vendor"], before_session)
+        self.assertIsNone(device.session)
+
+    def test_only_fresh_operator_commands_are_obeyed(self):
+        gateway = self.dev["gateway"]
+        _, attacker_key = pq_auth.generate_keypair()
+        now = int(time.time() * 1000)
+        self.send("_sim/control/gateway", b'{"cmd":"offline"}')
+        self.send("_sim/control/gateway", common.sign_control(attacker_key, "gateway", {"cmd": "offline"}, now).encode())
+        operator = (Path(_TMP.name) / "operator.key").read_bytes()
+        self.send("_sim/control/gateway", common.sign_control(operator, "vendor", {"cmd": "offline"}, now).encode())
+        self.send("_sim/control/gateway", common.sign_control(operator, "gateway", {"cmd": "offline"}, now - 10**7).encode())
+        self.assertFalse(gateway.offline)
+        topic, genuine = control("gateway", {"cmd": "offline"})
+        self.send(topic, genuine)
+        self.assertTrue(gateway.offline)
+        self.send(*control("gateway", {"cmd": "online"}))
+        self.send(topic, genuine)                                   # replay
+        self.assertFalse(gateway.offline)
+
+    def test_events_are_authenticated(self):
+        topic, payload = [m for m in self.bus.queue_log if m[0] == "_sim/events/vendor"][0]
+        key = (Path(_TMP.name) / "events" / "vendor.key").read_bytes()
+        self.assertEqual(common.open_event(key, payload)["source"], "vendor")
+        other = (Path(_TMP.name) / "events" / "gateway.key").read_bytes()
+        self.assertIsNone(common.open_event(other, payload))
+        self.assertIsNone(common.open_event(key, payload.replace(b"vendor", b"gatewa")))
+
+    def test_provisioned_identity_cannot_be_replaced(self):
+        with self.assertRaises(ValueError):
+            self.controller.join(OVEN, "vendor", fresh=True, public_key=new_identity("intruder"))
+        with self.assertRaises(ValueError):
+            self.controller.join(MOTOR, "nobody", fresh=True, public_key="AAAA")
+        with self.assertRaises(ValueError):
+            self.controller.join(MOTOR, "unprovisioned")
+
+    def test_each_volume_holds_only_its_own_secrets(self):
+        topology = generate.factory()
+        topology["containers"] = generate.containers(topology, 1)
+        with tempfile.TemporaryDirectory() as root:
+            provision.provision(topology, lambda name: Path(root) / name)
+            files = {v.name: {str(p.relative_to(v)) for p in v.rglob("*") if p.is_file()}
+                     for v in Path(root).iterdir()}
+        self.assertEqual({f for f in files["dev-vendor"] if f.endswith(".key")},
+                         {"devices/vendor.key", "events/vendor.key"})
+        self.assertFalse([f for f in files["dev-vendor"] if "token" in f or "master" in f])
+        self.assertEqual([v for v, f in files.items() if "controller.key" in f], ["controller"])
+        self.assertEqual([v for v, f in files.items() if "operator.key" in f], ["dashboard"])
+        self.assertEqual({f for f in files["attacker"] if "token" in f}, {"tokens/attacker.token"})
+
     # --------------------------------------------------------- join / refresh
     def test_new_publisher_is_accepted_and_removed_publisher_is_not(self):
-        common.save_identity(Path(_TMP.name) / "devices", "sensor-x")
+        public = new_identity("sensor-x")
         topic = f"{MOTOR}/sensor-x/reading"
-        self.controller.join(MOTOR, "sensor-x", fresh=True, publish_topic=topic)
+        self.controller.join(MOTOR, "sensor-x", fresh=True, publish_topic=topic, public_key=public)
         self.dev["sensor-x"] = Device("sensor-x", {"branches": {MOTOR: ["sensor-x"]}, "devices": {
             "sensor-x": {"publish": {"branch": MOTOR, "topic": topic}, "subscribe": False}}})
         self.bus.add(self.dev["sensor-x"])

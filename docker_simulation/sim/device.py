@@ -16,6 +16,7 @@ import random
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -23,7 +24,8 @@ from pqcrypto.kem import ml_kem_512
 
 from sim.common import (
     BOOTSTRAP, CONTROL, PROVISION_DIR, EventEmitter, apply_netem, connect_with_retry, fingerprint,
-    load_private, load_public, load_topology, new_client, path_fingerprints, session_aad, session_key,
+    load_event_key, load_private, load_public, load_topology, new_client, path_fingerprints, session_aad,
+    session_key, ControlGuard,
 )
 from src import pq_auth
 from src.lkh_tree import LkhClient
@@ -55,8 +57,22 @@ def _demo_sender() -> None:
 threading.Thread(target=_demo_sender, daemon=True).start()
 
 
+@dataclass(frozen=True)
+class DeviceSecrets:
+    identity: bytes          # our ML-DSA secret key
+    controller: bytes        # controller public key
+    operator: bytes          # dashboard operator public key (simulation commands)
+    event_key: bytes         # authenticates our dashboard events
+
+    @classmethod
+    def load(cls, device_id: str) -> "DeviceSecrets":
+        return cls(load_private(PROVISION_DIR / "devices" / f"{device_id}.key"),
+                   load_public(PROVISION_DIR / "controller.pub"),
+                   load_public(PROVISION_DIR / "operator.pub"), load_event_key(device_id))
+
+
 class Device:
-    def __init__(self, device_id: str, topology: dict[str, Any]) -> None:
+    def __init__(self, device_id: str, topology: dict[str, Any], secrets: DeviceSecrets | None = None) -> None:
         cfg = topology["devices"][device_id]
         self.device_id = device_id
         self.configured = [b for b, members in topology["branches"].items() if device_id in members]
@@ -66,8 +82,12 @@ class Device:
         self.publish_cfg: dict[str, Any] | None = cfg.get("publish")
         self.subscribes: bool = bool(cfg.get("subscribe"))
 
-        self.identity = load_private(PROVISION_DIR / "devices" / f"{device_id}.key")
-        self.controller_pub = load_public(PROVISION_DIR / "controller.pub")
+        secrets = secrets or DeviceSecrets.load(device_id)
+        self.identity = secrets.identity
+        self.controller_pub = secrets.controller
+        self.controller_id = pq_auth.key_id(secrets.controller)    # our signatures name this controller
+        self.guard = ControlGuard(secrets.operator)
+        self._hello_issued = 0
         self.kem_public, self.kem_secret = ml_kem_512.keygen()
 
         self.session: bytes | None = None
@@ -85,7 +105,7 @@ class Device:
         self.client = new_client(f"dev-{device_id}")
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
-        self.events = EventEmitter(self.client, device_id)
+        self.events = EventEmitter(self.client, device_id, secrets.event_key)
 
     # --------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -154,7 +174,10 @@ class Device:
         self._send_hello()
 
     def _handle_control(self, topic: str, payload: bytes) -> None:
-        command = json.loads(payload)
+        command = self.guard.accept(topic, payload)
+        if command is None:
+            self.events.emit("control_rejected", reason="not a fresh command signed by the operator")
+            return
         cmd = command.get("cmd")
         if cmd == "offline":
             self.offline = True
@@ -192,8 +215,13 @@ class Device:
 
     # -------------------------------------------------------------- onboarding
     def _send_hello(self) -> None:
+        """Step 1. Signed, with a strictly increasing number, so nobody else can ask for challenges."""
+        with self.lock:
+            self._hello_issued = max(self._hello_issued + 1, int(time.time() * 1000))
+            sent = {"device_id": self.device_id, "issued": self._hello_issued}
+        signature = pq_auth.sign(self.identity, "onboard-hello", {**sent, "controller": self.controller_id})
         self.client.publish(f"{BOOTSTRAP}/{self.device_id}/onboarding-hello",
-                            json.dumps({"v": 2, "device_id": self.device_id}), qos=1)
+                            json.dumps({"v": 2, **sent, "signature": signature}), qos=1)
 
     def _handle_challenge(self, payload: bytes) -> None:
         """Step 2: sign (challenge, our ML-KEM public key) with ML-DSA."""
@@ -206,9 +234,8 @@ class Device:
             self._challenge = challenge
             signed = {"device_id": self.device_id, "challenge": challenge,
                       "kem_public_key": base64.b64encode(self.kem_public).decode()}
-        request = json.dumps({"v": 2, **signed,
-                              "signature": pq_auth.sign(self.identity, "onboard-request", signed)},
-                             sort_keys=True).encode()
+        signature = pq_auth.sign(self.identity, "onboard-request", {**signed, "controller": self.controller_id})
+        request = json.dumps({"v": 2, **signed, "signature": signature}, sort_keys=True).encode()
         self.client.publish(f"{BOOTSTRAP}/{self.device_id}/onboarding-request", request, qos=1)
         self.events.emit("onboard_requested", bytes=len(request))
 

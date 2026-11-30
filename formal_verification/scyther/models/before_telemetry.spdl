@@ -1,0 +1,23 @@
+/* BEFORE the fix: no publisher signature, group key known to a malicious member. */
+usertype SessionKey;
+const topic: Nonce;
+const groupkey: SessionKey;
+hashfunction kdf;
+
+protocol BeforeTelemetry(P, S)
+{
+  role P
+  {
+    fresh seq, reading: Nonce;
+    send_1(P, S, seq, {P, seq, reading}kdf(groupkey, topic));
+    claim_P1(P, Reachable);
+  }
+  role S
+  {
+    var seq, reading: Nonce;
+    recv_1(P, S, seq, {P, seq, reading}kdf(groupkey, topic));
+    claim_S1(S, Alive);
+    claim_S2(S, Niagree);
+    claim_S3(S, Reachable);
+  }
+}

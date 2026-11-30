@@ -1,0 +1,26 @@
+(* Signed onboarding hello: the controller hands out a challenge only for a hello
+   the device itself signed. The "strictly increasing number" is program state
+   that is not modelled. *)
+free dev, other: bitstring.
+free tHELLO: bitstring.
+free skD, skC: skey [private].
+
+event DevHello(bitstring, bitstring).
+event CtrlChallenge(bitstring, bitstring).
+
+query n: bitstring; event(CtrlChallenge(dev, n)) ==> event(DevHello(dev, n)).
+query n: bitstring; inj-event(CtrlChallenge(dev, n)) ==> inj-event(DevHello(dev, n)).
+query n: bitstring; event(CtrlChallenge(dev, n)).
+
+let Device(pkC: pkey) = new n: bitstring; event DevHello(dev, n); out(c, (dev, n, sign((tHELLO, dev, pkC, n), skD))).
+
+let Controller(pkD: pkey) =
+    in(c, (=dev, n: bitstring, sg: bitstring));
+    if verify(sg, pkD, (tHELLO, dev, spk(skC), n)) then
+    event CtrlChallenge(dev, n); new ch: bitstring; out(c, ch).
+
+process
+    out(c, spk(skD));
+    out(c, spk(skC));                    (* public keys are public *)
+    new skE: skey; out(c, skE);          (* another device that has been compromised *)
+    ( !Device(spk(skC)) | !Controller(spk(skD)) )

@@ -1,0 +1,43 @@
+/* Management plane: operator-signed commands, and events with a per-component MAC.
+   Freshness (time window, increasing numbers) cannot be expressed in Scyther. */
+usertype Label;
+const tControl, tEvent: Label;
+hashfunction mac;
+
+protocol Control(O, D)
+{
+  role O
+  {
+    fresh command, issued: Nonce;
+    send_1(O, D, command, issued, {tControl, D, command, issued}sk(O));
+    claim_O1(O, Reachable);
+  }
+  role D
+  {
+    var command, issued: Nonce;
+    recv_1(O, D, command, issued, {tControl, D, command, issued}sk(O));
+    claim_D1(D, Alive);
+    claim_D2(D, Niagree);
+    claim_D3(D, Nisynch);
+    claim_D4(D, Reachable);
+  }
+}
+
+protocol Events(D, B)
+{
+  role D
+  {
+    fresh body: Nonce;
+    send_1(D, B, body, mac(k(D,B), tEvent, D, body));
+    claim_D1(D, Reachable);
+  }
+  role B
+  {
+    var body: Nonce;
+    recv_1(D, B, body, mac(k(D,B), tEvent, D, body));
+    claim_B1(B, Alive);
+    claim_B2(B, Niagree);
+    claim_B3(B, Nisynch);
+    claim_B4(B, Reachable);
+  }
+}

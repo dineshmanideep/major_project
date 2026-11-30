@@ -1,0 +1,54 @@
+/* Branch-key delivery, acknowledgement and resync under the session key k(C,D).
+   The counter is modelled as a nonce: Scyther cannot express "refuse old counters". */
+usertype SessionKey, Label;
+const tUpdate, tAck, tResync: Label;
+const branch: Nonce;
+
+protocol KeyDelivery(C, D)
+{
+  role C
+  {
+    fresh counter, version: Nonce;
+    fresh root: SessionKey;
+
+    send_1(C, D, counter, version, {tUpdate, D, branch, counter, version, root}k(C,D));
+    recv_2(D, C, {tAck, D, branch, version}k(C,D));
+
+    claim_C1(C, Secret, root);
+    claim_C2(C, Alive);
+    claim_C3(C, Niagree);
+    claim_C4(C, Nisynch);
+    claim_C5(C, Reachable);
+  }
+  role D
+  {
+    var counter, version: Nonce;
+    var root: SessionKey;
+
+    recv_1(C, D, counter, version, {tUpdate, D, branch, counter, version, root}k(C,D));
+    send_2(D, C, {tAck, D, branch, version}k(C,D));
+
+    claim_D1(D, Secret, root);
+    claim_D2(D, Niagree);
+    claim_D3(D, Nisynch);
+    claim_D4(D, Reachable);
+  }
+}
+
+protocol Resync(D, C)
+{
+  role D
+  {
+    fresh counter: Nonce;
+    send_1(D, C, counter, {tResync, D, branch, counter}k(C,D));
+    claim_D1(D, Reachable);
+  }
+  role C
+  {
+    var counter: Nonce;
+    recv_1(D, C, counter, {tResync, D, branch, counter}k(C,D));
+    claim_C1(C, Alive);
+    claim_C2(C, Niagree);
+    claim_C3(C, Reachable);
+  }
+}

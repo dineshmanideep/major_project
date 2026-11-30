@@ -108,16 +108,41 @@ Components publish JSON events on `_sim/events/<source>` (kind, timestamps, key 
 ML-DSA-44 on this PC: signing about 9.5 ms, verifying about 0.17 ms. These are desktop figures, not
 device benchmarks.
 
-## 6. Limitations (state these in the paper)
+## 6. Controller and management-plane security
+| Threat | Defence |
+|---|---|
+| A compromised device reads other keys | one key volume per container, read-only; only the one-shot provisioner sees all |
+| Anyone calls the controller, device host or attacker API | bearer tokens; the controller and attacker ports are no longer published |
+| Anyone uses the dashboard | operator token (login link); cookie is HttpOnly and SameSite=Strict; port bound to 127.0.0.1 |
+| Fake or replayed simulation commands | signed with the operator's ML-DSA key; target, time window (5 min) and increasing number checked |
+| Fake or replayed dashboard events | HMAC with a per-component key; duplicates dropped; counted on the page |
+| Flooding onboarding to block a device | the hello is signed and strictly increasing, so only the device can request challenges |
+| Replacing a provisioned identity | refused by the controller |
+| A device's messages relayed to a controller it did not mean | signed hello and request name the controller (hash of its public key); found with Scyther |
+| Container escape helpers | all capabilities dropped (NET_ADMIN only where delay/loss is used), no-new-privileges |
+
+Verified by `test_security.py` (6 management tests) and by `e2e_test.py` from inside the network.
+
+**Still not covered**
+- A compromise of the **controller** or **dashboard** container, or of the Docker host, exposes everything.
+- The controller is a single point of failure; state is in memory and a restart loses trees and sessions.
+- Keys are plain files (no HSM, no encryption at rest). Tokens travel over unencrypted HTTP inside the
+  simulation network; anyone able to capture that traffic learns them.
+- The broker is anonymous: flooding it, or flooding the controller with messages it must verify, can still
+  deny service.
+- `/api/demo` (plaintext sample for the page) is unauthenticated, so a sample on that tab can be faked.
+- A device restarted as a new process forgets which command numbers it saw; a captured command can be
+  replayed to it within the 5-minute window. The same applies to hellos after a controller restart.
+
+## 7. Limitations (state these in the paper)
 - Single Docker host: timings are not a hardware or network benchmark.
-- Telemetry signatures make messages about 16 times larger; a lighter design (for example signing batches)
-  is future work.
+- Telemetry signatures make messages about 16 times larger; signing batches is possible future work.
 - Trees do not shrink or rebalance; minimum 2 members; LKH saves little for small groups.
 - A refresh costs one private message per member, and does not help if session or identity keys leaked.
 - A removed member can read traffic captured before its removal.
 - In-flight messages can be rejected during a key change.
-- Onboarding hello/challenge messages are unsigned: an attacker can delay onboarding (denial of service).
-- The controller is a single trusted point; its state is in memory and a restart loses it.
-- Control topics, HTTP APIs, shared provisioning volume, anonymous Mosquitto and the plaintext demo channel
-  are simulation shortcuts.
+- The onboarding challenge is unsigned: an on-path attacker can still delay onboarding.
+- Formal models (ProVerif, Scyther) do not express counters or time windows and assume the controller's
+  key stays secret. Results: `../formal_verification/protocol/PROVERIF_RESULTS.md` and
+  `../formal_verification/scyther/SCYTHER_RESULTS.md`.
 - `../network_implementation/` is the older demo: classical signatures and unsigned rekeying.

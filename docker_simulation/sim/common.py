@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -44,11 +45,12 @@ def fingerprint(key: bytes) -> str:
 
 
 # ------------------------------------------------- identities (ML-DSA-44)
-def save_identity(directory: Path, name: str) -> None:
+def save_identity(directory: Path, name: str) -> bytes:
     directory.mkdir(parents=True, exist_ok=True)
     public_key, secret_key = pq_auth.generate_keypair()
     (directory / f"{name}.key").write_bytes(secret_key)
     (directory / f"{name}.pub").write_bytes(public_key)
+    return public_key
 
 
 def load_private(path: Path) -> bytes:
@@ -60,6 +62,69 @@ def load_public(path: Path) -> bytes:
     if len(data) != pq_auth.PUBLIC_KEY_SIZE:
         raise ValueError(f"{path.name} is not an ML-DSA-44 public key; run `docker compose down -v`")
     return data
+
+
+# ------------------------------------------------- management-plane secrets
+def derive_event_key(master: bytes, source: str) -> bytes:
+    """Per-component key that authenticates its dashboard events."""
+    return hmac.new(master, b"MP1-EVENT-v1" + source.encode("utf-8"), hashlib.sha256).digest()
+
+
+def load_event_key(name: str) -> bytes:
+    return (PROVISION_DIR / "events" / f"{name}.key").read_bytes()
+
+
+def load_token(name: str) -> str:
+    return (PROVISION_DIR / "tokens" / f"{name}.token").read_text().strip()
+
+
+def seal_event(key: bytes, event: dict[str, Any]) -> str:
+    body = json.dumps(event)
+    return json.dumps({"body": body, "mac": hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()})
+
+
+def open_event(key: bytes, payload: bytes) -> dict[str, Any] | None:
+    """The event, or None if the MAC is wrong or the message is malformed."""
+    try:
+        wrapper = json.loads(payload)
+        body, mac = wrapper["body"], wrapper["mac"]
+        expected = hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, mac):
+            return None
+        return json.loads(body)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+CONTROL_WINDOW_MS = 300_000
+
+
+def sign_control(operator_secret: bytes, target: str, command: dict[str, Any], issued: int) -> str:
+    """A dashboard command. Values must be strings or integers (same bytes in C)."""
+    content = {**command, "target": target, "issued": issued}
+    return json.dumps({**content, "signature": pq_auth.sign(operator_secret, "control", content)})
+
+
+class ControlGuard:
+    """Accepts only fresh commands signed by the operator and addressed to us."""
+
+    def __init__(self, operator_public_key: bytes) -> None:
+        self.key = operator_public_key
+        self.last: dict[str, int] = {}
+
+    def accept(self, topic: str, payload: bytes) -> dict[str, Any] | None:
+        try:
+            message = json.loads(payload)
+            signature = message.pop("signature")
+            target, issued = message["target"], message["issued"]
+            if (target != topic.rsplit("/", 1)[-1] or not isinstance(issued, int)
+                    or abs(time.time() * 1000 - issued) > CONTROL_WINDOW_MS or issued <= self.last.get(target, 0)
+                    or not pq_auth.verify(self.key, "control", message, signature)):
+                return None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+        self.last[target] = issued
+        return message
 
 
 # --------------------------------------------------------- wire-format helpers
@@ -132,6 +197,10 @@ class JsonHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def has_token(self, token: str) -> bool:
+        given = self.headers.get("Authorization", "")
+        return hmac.compare_digest(given.encode(), f"Bearer {token}".encode())
+
     def read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", 0))
         if length > 65536:
@@ -145,10 +214,14 @@ class JsonHandler(BaseHTTPRequestHandler):
         pass
 
 
-def post_json(url: str, body: dict[str, Any] | None, timeout: float = 10) -> tuple[int, dict[str, Any]]:
+def post_json(url: str, body: dict[str, Any] | None, timeout: float = 10,
+              token: str | None = None) -> tuple[int, dict[str, Any]]:
     """GET (body is None) or POST a JSON API; never raises for HTTP/network errors."""
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, json.loads(response.read())
@@ -168,12 +241,13 @@ class EventEmitter:
     They are a measurement aid and would not exist in a real deployment.
     """
 
-    def __init__(self, client: mqtt.Client, source: str) -> None:
+    def __init__(self, client: mqtt.Client, source: str, key: bytes) -> None:
         self.client = client
         self.source = source
+        self.key = key
         self.log = logging.getLogger(source)
 
     def emit(self, kind: str, **fields: Any) -> None:
         event = {"ts": time.time(), "source": self.source, "kind": kind, **fields}
         self.log.info("%s %s", kind, {k: v for k, v in fields.items()})
-        self.client.publish(f"{EVENTS}/{self.source}", json.dumps(event), qos=0)
+        self.client.publish(f"{EVENTS}/{self.source}", seal_event(self.key, event), qos=0)

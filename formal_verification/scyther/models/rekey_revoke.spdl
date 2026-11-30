@@ -1,0 +1,28 @@
+/* Revocation broadcast: the new root is wrapped under a subgroup key the revoked
+   member never had (modelled as k(C,M)); the broadcast is signed by the controller. */
+usertype SessionKey, Label;
+const tPackage: Label;
+const branch: Nonce;
+
+protocol RekeyRevoke(C, M)
+{
+  role C
+  {
+    fresh version: Nonce;
+    fresh root: SessionKey;
+    send_1(C, M, version, {root}k(C,M), {tPackage, branch, version, {root}k(C,M)}sk(C));
+    claim_C1(C, Secret, root);
+    claim_C2(C, Reachable);
+  }
+  role M
+  {
+    var version: Nonce;
+    var root: SessionKey;
+    recv_1(C, M, version, {root}k(C,M), {tPackage, branch, version, {root}k(C,M)}sk(C));
+    claim_M1(M, Secret, root);
+    claim_M2(M, Alive);
+    claim_M3(M, Niagree);
+    claim_M4(M, Nisynch);
+    claim_M5(M, Reachable);
+  }
+}

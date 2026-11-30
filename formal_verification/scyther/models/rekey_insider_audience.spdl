@@ -1,0 +1,29 @@
+/* DIAGNOSTIC: as the implemented model, but the signature also names the receiver
+   (standing for "the group"). Shows that only the unnamed audience causes the
+   agreement failure: the sender still cannot be forged. */
+usertype SessionKey, Label;
+const tPackage: Label;
+const branch: Nonce;
+const oldroot: SessionKey;
+
+protocol RekeyInsiderAudience(C, M)
+{
+  role C
+  {
+    fresh version: Nonce;
+    fresh root: SessionKey;
+    send_1(C, M, version, {root}oldroot, {tPackage, M, branch, version, {root}oldroot}sk(C));
+    claim_C1(C, Reachable);
+  }
+  role M
+  {
+    var version: Nonce;
+    var root: SessionKey;
+    recv_1(C, M, version, {root}oldroot, {tPackage, M, branch, version, {root}oldroot}sk(C));
+    claim_M1(M, Alive);
+    claim_M2(M, Niagree);
+    claim_M3(M, Nisynch);
+    claim_M4(M, Reachable);
+    claim_M5(M, Secret, root);
+  }
+}

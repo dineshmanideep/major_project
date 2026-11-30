@@ -24,7 +24,8 @@ cd c_device
 ./run_sim.sh gateway oven-01      # your choice
 ./run_sim.sh stop
 ```
-Dashboard: http://localhost:8000. All buttons work for C devices (revoke, add, refresh, offline, restart,
+Dashboard login link: `docker compose exec dashboard python -m sim.token` (from `docker_simulation/`).
+All buttons work for C devices (revoke, add, refresh, offline, restart,
 insider attacks, delay/loss). Devices added from the web page still run in Python.
 For a larger topology, generate it with `--swarm-size 1`, then `./run_sim.sh --all`.
 
@@ -60,7 +61,7 @@ The diagram is in `wokwi/`; I could not run it, since it needs your Wokwi accoun
    ```bash
    cd docker_simulation
    docker compose run --rm --no-deps -T -v "$PWD/../c_device/esp32:/esp" provision \
-     python /esp/provision_esp.py --id vendor --provision /provision \
+     python /esp/provision_esp.py --id vendor --provision /vol/dev-vendor \
      --topology /config/topology.json --out /esp/main/mp1_provision.h
    ```
 2. Build with the default (Wi-Fi) settings:

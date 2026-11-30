@@ -9,20 +9,48 @@ It resets the simulation at the start and at the end.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 DASH = "http://localhost:8000"
 MOTOR, OVEN = "factory/line3/motor", "factory/line3/oven"
 FACTORY = {"motor-01", "oven-01", "gateway", "dashboard", "vendor"}
 failures: list[str] = []
+SIM_DIR = Path(__file__).resolve().parent
 
 
-def call(path: str, body: dict | None = None):
+def operator_token() -> str:
+    """MP1_TOKEN, or read it from the running dashboard container."""
+    if os.environ.get("MP1_TOKEN"):
+        return os.environ["MP1_TOKEN"]
+    done = subprocess.run(["docker", "compose", "exec", "-T", "dashboard", "python", "-m", "sim.token", "--raw"],
+                          cwd=SIM_DIR, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("cannot read the operator token: is the simulation running?\n" + done.stderr)
+    return done.stdout.strip()
+
+
+TOKEN = ""
+
+
+def inside(service: str, code: str) -> str:
+    """Run Python inside one of the containers (the attacker's point of view)."""
+    done = subprocess.run(["docker", "compose", "exec", "-T", service, "python", "-c", code],
+                          cwd=SIM_DIR, capture_output=True, text=True, timeout=60)
+    return done.stdout.strip() or done.stderr.strip()[-300:]
+
+
+def call(path: str, body: dict | None = None, token: str | None = None):
+    global TOKEN
+    TOKEN = TOKEN or operator_token()
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(DASH + path, data, {"Content-Type": "application/json"})
+    request = urllib.request.Request(DASH + path, data, {
+        "Content-Type": "application/json", "Authorization": f"Bearer {TOKEN if token is None else token}"})
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             raw, code = response.read(), response.status
@@ -90,7 +118,7 @@ def reset() -> bool:
 
 
 def main() -> None:
-    check("page is served", call("/")[1].lstrip().startswith("<!doctype html>"))
+    check("page is served after login", "id=\"branchCards\"" in call("/")[1])
     check("reset gives a clean, fully onboarded system", reset(), state())
 
     check("all onboarding steps recorded", wait(lambda: all(
@@ -249,6 +277,57 @@ def main() -> None:
     check("no internal errors", not [e for e in state()["events"] if e["kind"] in
           ("device_error", "controller_error", "netem_failed", "onboard_failed")],
           [e for e in state()["events"] if "error" in e["kind"] or "failed" in e["kind"]])
+
+    # ---- controller and management security, attacked from inside the network
+    check("dashboard refuses requests without a token", call("/api/state", token="")[0] == 401
+          and call("/api/revoke", {"branch": MOTOR, "device_id": "gateway"}, token="wrong")[0] == 401)
+    shell = lambda command: subprocess.run(["docker", "compose", "exec", "-T", "dev-vendor", "sh", "-c", command],
+                                           cwd=SIM_DIR, capture_output=True, text=True, timeout=60)
+    files = sorted(shell("cd /provision && find . -type f").stdout.replace("./", "").split())
+    check("a device sees only its own secrets", files == sorted(
+          ["controller.pub", "operator.pub", "devices/vendor.key", "devices/vendor.pub", "events/vendor.key"]), files)
+    write = shell("echo x > /provision/devices/vendor.key")
+    check("a device cannot modify its key volume", write.returncode != 0, write.stderr)
+    # any machine on the simulation network without the operator or API tokens
+    probe = inside("attacker", """
+import json, urllib.request, urllib.error
+def status(url, body=None):
+    try:
+        data = None if body is None else json.dumps(body).encode()
+        return urllib.request.urlopen(urllib.request.Request(url, data, {'Content-Type': 'application/json'}), timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+print(json.dumps({
+  'revoke': status('http://controller:8080/revoke', {'branch': 'factory/line3/oven', 'device_id': 'dashboard'}),
+  'state': status('http://controller:8080/state'),
+  'host': status('http://devicehost:8090/devices', {'device_id': 'x', 'branch': 'factory/line3/oven', 'role': 'both'}),
+  'attacker': status('http://attacker:8081/', {'attack': 'reset'}),
+  'dash': status('http://dashboard:8000/api/revoke', {'branch': 'factory/line3/oven', 'device_id': 'dashboard'})}))
+""")
+    try:
+        seen = json.loads(probe)
+    except ValueError:
+        seen = {}
+    check("no management API works without its token", len(seen) == 5 and all(v == 401 for v in seen.values()), probe)
+    check("membership unchanged by the attempts", "dashboard" in ctrl()[OVEN]["members"])
+    before = count("gateway", "control_rejected")
+    code, _ = call("/api/attack", {"attack": "fake_command"})
+    check("fake command is ignored", code == 200 and wait(lambda: count("gateway", "control_rejected") > before)
+          and not devs()["gateway"]["offline"], devs()["gateway"])
+    before = state()["forged_events"]
+    call("/api/attack", {"attack": "fake_event"})
+    check("fake dashboard event is dropped", wait(lambda: state()["forged_events"] > before)
+          and not devs()["gateway"]["offline"])
+    topic = "_bootstrap/oven-01/onboarding-hello"
+    rejected = len([e for e in state()["events"] if e["kind"] == "onboard_rejected"])
+    inside("attacker", f"""
+import paho.mqtt.publish as p
+p.multiple([('{topic}', '{{"v":2,"device_id":"oven-01"}}', 1, False)] * 200, hostname='mosquitto')
+""")
+    check("unsigned hello flood is refused", wait(lambda: len([e for e in state()["events"]
+          if e["kind"] == "onboard_rejected"]) > rejected))
+    call("/api/device", {"device_id": "oven-01", "cmd": "restart"})
+    check("device still onboards after the flood", wait(lambda: in_sync("oven-01", OVEN)) and progresses("oven-01", "published"))
 
     # ---- reset
     check("reset restores the factory scenario", reset(), state())

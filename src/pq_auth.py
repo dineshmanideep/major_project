@@ -8,6 +8,7 @@ HKDF/HMAC-SHA-256.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from typing import Any
 
@@ -26,6 +27,11 @@ def generate_keypair() -> tuple[bytes, bytes]:
     """Return ``(public_key, secret_key)``."""
     public_key, secret_key = ml_dsa_44.keygen()
     return bytes(public_key), bytes(secret_key)
+
+
+def key_id(public_key: bytes) -> str:
+    """Name of a party: SHA-256 of its public key. Signatures include it to say whom they are for."""
+    return hashlib.sha256(public_key).hexdigest()
 
 
 def canonical(label: str, content: Any) -> bytes:

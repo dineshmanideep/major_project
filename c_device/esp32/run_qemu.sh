@@ -14,7 +14,7 @@ docker compose -f docker-compose.yml -f "$here/compose.esp.yml" up -d --build --
 # factory provisioning: copy this device's keys into a header
 docker compose -f docker-compose.yml run --rm --no-deps -T \
     -v "$here:/esp" provision python /esp/provision_esp.py --id "$device" \
-    --provision /provision --topology /config/topology.json --out /esp/main/mp1_provision.h
+    --provision "/vol/dev-$device" --topology /config/topology.json --out /esp/main/mp1_provision.h
 
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$here/..:/work" -w /work/esp32 mp1-esp sh -c '
   idf.py -B build-qemu -D SDKCONFIG=build-qemu/sdkconfig \

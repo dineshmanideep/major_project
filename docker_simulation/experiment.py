@@ -11,17 +11,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 DASH = "http://localhost:8000"
+SIM_DIR = Path(__file__).resolve().parent
+
+
+def operator_token() -> str:
+    """MP1_TOKEN, or read it from the running dashboard container."""
+    if os.environ.get("MP1_TOKEN"):
+        return os.environ["MP1_TOKEN"]
+    done = subprocess.run(["docker", "compose", "exec", "-T", "dashboard", "python", "-m", "sim.token", "--raw"],
+                          cwd=SIM_DIR, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("cannot read the operator token: is the simulation running?\n" + done.stderr)
+    return done.stdout.strip()
+
+
+TOKEN = ""
 
 
 def call(path: str, body: dict | None = None) -> bytes:
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(DASH + path, data, {"Content-Type": "application/json"})
+    global TOKEN
+    TOKEN = TOKEN or operator_token()
+    request = urllib.request.Request(DASH + path, data, {"Content-Type": "application/json",
+                                                        "Authorization": f"Bearer {TOKEN}"})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return response.read()

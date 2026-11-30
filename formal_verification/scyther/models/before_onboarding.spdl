@@ -1,0 +1,36 @@
+/* BEFORE the fix: no challenge, and the controller's signature does not cover the
+   device's KEM public key. ML-KEM "implicit rejection" (decapsulating with the wrong
+   key gives a wrong secret instead of an error) is modelled by letting the device
+   accept any ciphertext as an opaque value. */
+usertype Label;
+
+
+
+const tRequest, tResponse: Label;
+
+protocol BeforeOnboarding(D, C)
+{
+  role D
+  {
+    fresh kemseed: Nonce;
+    var ciphertext: Ticket;
+
+    send_1(D, C, D, pk(kemseed), {tRequest, D, pk(kemseed)}sk(D));
+    recv_2(C, D, ciphertext, {tResponse, D, ciphertext}sk(C));
+
+    claim_D1(D, Niagree);
+    claim_D2(D, Nisynch);
+    claim_D3(D, Reachable);
+  }
+  role C
+  {
+    var kemseed: Nonce;
+    fresh ss: Nonce;
+
+    recv_1(D, C, D, pk(kemseed), {tRequest, D, pk(kemseed)}sk(D));
+    send_2(C, D, {ss}pk(kemseed), {tResponse, D, {ss}pk(kemseed)}sk(C));
+
+    claim_C1(C, Secret, ss);
+    claim_C2(C, Reachable);
+  }
+}

@@ -1,0 +1,29 @@
+/* Join broadcast against an INSIDER: the new root is wrapped under the old root,
+   which the attacker knows (a public constant). Secrecy cannot hold (an insider may
+   read a join); the question is whether the insider can FORGE one. */
+usertype SessionKey, Label;
+const tPackage: Label;
+const branch: Nonce;
+const oldroot: SessionKey;
+
+protocol RekeyInsider(C, M)
+{
+  role C
+  {
+    fresh version: Nonce;
+    fresh root: SessionKey;
+    send_1(C, M, version, {root}oldroot, {tPackage, branch, version, {root}oldroot}sk(C));
+    claim_C1(C, Reachable);
+  }
+  role M
+  {
+    var version: Nonce;
+    var root: SessionKey;
+    recv_1(C, M, version, {root}oldroot, {tPackage, branch, version, {root}oldroot}sk(C));
+    claim_M1(M, Alive);
+    claim_M2(M, Niagree);
+    claim_M3(M, Nisynch);
+    claim_M4(M, Reachable);
+    claim_M5(M, Secret, root);
+  }
+}

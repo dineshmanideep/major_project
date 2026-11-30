@@ -10,10 +10,10 @@ AES-256-GCM envelopes, LKH tree) unchanged. How it works is in
 |---|---|
 | `mosquitto` | Stock Eclipse Mosquitto – untrusted broker |
 | `provision` | One-shot: creates ML-DSA-44 identities (models manufacturing) |
-| `controller` | Key Controller: ML-KEM-512 + ML-DSA-44 onboarding, LKH trees, revoke/join/refresh/resync (127.0.0.1:8080) |
+| `controller` | Key Controller: ML-KEM-512 + ML-DSA-44 onboarding, LKH trees, revoke/join/refresh/resync (internal API only) |
 | `dev-*` / `swarm-*` | Devices from `topology.json` (1..N per container) |
 | `devicehost` | Runs devices you add while the simulation is live |
-| `attacker` | Sniffs, replays, tampers, redirects, forges (127.0.0.1:8081) |
+| `attacker` | Sniffs, replays, tampers, redirects, forges; also fake commands and events |
 | `dashboard` | Web UI + metrics collector (http://localhost:8000) |
 
 **Post-quantum:** every public-key operation uses ML-KEM-512 (key establishment) or ML-DSA-44
@@ -34,7 +34,11 @@ cd docker_simulation
 python3 generate.py            # writes topology.json + docker-compose.yml
 docker compose up -d --build   # first build takes a few minutes
 ```
-Open **http://localhost:8000**. Within about 10 s every device is `active`.
+Get your login link, then open it:
+```bash
+docker compose exec dashboard python -m sim.token
+```
+Within about 10 s every device is `active`. The page asks for this token; it changes after `down -v`.
 
 ## Using the web page
 
@@ -101,11 +105,13 @@ cd ../.. && .venv/bin/python -m unittest tests.test_lkh
 docker compose logs -f controller           # onboarding / rekey events
 docker compose logs -f dev-vendor           # one device (names: dev-<id> or swarm-*)
 docker compose logs -f devicehost           # devices added from the page
-curl localhost:8080/state                   # controller view (members, versions, tree)
-curl -X POST localhost:8000/api/revoke -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
-curl -X POST localhost:8000/api/join   -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
-curl -X POST localhost:8000/api/attack -d '{"attack":"tamper"}'
-curl -X POST localhost:8000/api/refresh -d '{"branch":"factory/line3/motor"}'
+TOKEN=$(docker compose exec -T dashboard python -m sim.token --raw)
+auth="Authorization: Bearer $TOKEN"
+curl -H "$auth" localhost:8000/api/controller                     # members, versions, tree
+curl -H "$auth" -X POST localhost:8000/api/revoke -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
+curl -H "$auth" -X POST localhost:8000/api/join   -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
+curl -H "$auth" -X POST localhost:8000/api/attack -d '{"attack":"tamper"}'
+curl -H "$auth" -X POST localhost:8000/api/refresh -d '{"branch":"factory/line3/motor"}'
 docker compose exec mosquitto mosquitto_sub -t 'factory/#' -v     # what the broker carries
 ```
 
@@ -113,7 +119,7 @@ docker compose exec mosquitto mosquitto_sub -t 'factory/#' -v     # what the bro
 They run `tc netem` inside the containers (which have `NET_ADMIN`) and need the host kernel's `sch_netem` module. They affect a container's **outgoing** traffic only; devices sharing a swarm container are affected together. MQTT runs over TCP, so loss appears as extra delay.
 
 ## Troubleshooting
-- `port is already allocated`: change the host side of `ports:` in `generate.py` (8000/8080/8081; bound to 127.0.0.1).
+- `port is already allocated`: change the host side of `ports:` in `generate.py` (8000; bound to 127.0.0.1).
 - Page open but "disconnected": `docker compose ps -a`, then `docker compose logs dashboard`.
 - Devices stuck `onboarding`: `docker compose logs controller` (onboarding retries every 3 s).
 - "Network setting failed": the kernel lacks `sch_netem`; try `sudo modprobe sch_netem`.

@@ -57,6 +57,8 @@ class CNode:
             "subscribes": bool(cfg.get("subscribe")), "publish": cfg.get("publish"),
             "sk": b64((directory / "devices" / f"{device_id}.key").read_bytes()),
             "controller": b64((directory / "controller.pub").read_bytes()),
+            "operator": b64((directory / "operator.pub").read_bytes()),
+            "event_key": b64((directory / "events" / f"{device_id}.key").read_bytes()),
         }
 
     def call(self, command: dict) -> list[dict]:
@@ -104,10 +106,7 @@ class InteropTests(unittest.TestCase):
 
     def setUp(self):
         self.topology = base.generate.factory()
-        directory = Path(os.environ["PROVISION_DIR"])
-        common.save_identity(directory, "controller")
-        for device_id in self.topology["devices"]:
-            common.save_identity(directory / "devices", device_id)
+        base.provision_all(self.topology)
         self.bus = base.Bus()
         self.controller = base.Controller(self.topology)
         self.bus.add(self.controller)
@@ -226,11 +225,10 @@ class InteropTests(unittest.TestCase):
 
     def test_split_join_moving_c_devices_and_many_changes(self):
         rng = random.Random(3)
-        directory = Path(os.environ["PROVISION_DIR"]) / "devices"
         extra = [f"extra-{i}" for i in range(6)]
         for name in extra:
-            common.save_identity(directory, name)
-            self.controller.join(MOTOR, name, fresh=True)     # splits leaves, moving existing members
+            self.controller.join(MOTOR, name, fresh=True,     # splits leaves, moving existing members
+                                 public_key=base.new_identity(name))
             self.bus.pump()
             self.in_sync("vendor"), self.in_sync("motor-01")
         for _ in range(30):
@@ -261,9 +259,9 @@ class InteropTests(unittest.TestCase):
         self.in_sync("vendor", OVEN)
         self.python_publish("oven-01", f"{OVEN}/temp", OVEN)
         self.assertEqual(self.last("decrypt_ok", "vendor")["sender"], "oven-01")
-        common.save_identity(Path(os.environ["PROVISION_DIR"]) / "devices", "sensor-x")
+        public = base.new_identity("sensor-x")
         topic = f"{MOTOR}/sensor-x/reading"
-        self.controller.join(MOTOR, "sensor-x", fresh=True, publish_topic=topic)
+        self.controller.join(MOTOR, "sensor-x", fresh=True, publish_topic=topic, public_key=public)
         self.dev["sensor-x"] = Device("sensor-x", {"branches": {MOTOR: ["sensor-x"]}, "devices": {
             "sensor-x": {"publish": {"branch": MOTOR, "topic": topic}}}})
         self.bus.add(self.dev["sensor-x"])
@@ -277,18 +275,39 @@ class InteropTests(unittest.TestCase):
 
     def test_offline_then_resync_and_restart(self):
         node = self.c["vendor"]
-        self.send("_sim/control/vendor", b'{"cmd":"offline"}')
+        self.send(*base.control("vendor", {"cmd": "offline"}))
         self.controller.revoke(MOTOR, "gateway")
         self.bus.pump()
         self.assertNotIn("rekey_applied", self.kinds("vendor"))
-        self.send("_sim/control/vendor", b'{"cmd":"online"}')
+        self.send(*base.control("vendor", {"cmd": "online"}))
         self.in_sync("vendor")
-        self.send("_sim/control/vendor", b'{"cmd":"restart"}')
+        self.send(*base.control("vendor", {"cmd": "restart"}))
         self.assertIn("restarted", self.kinds("vendor"))
         self.in_sync("vendor")
         self.c_publish()
         self.assertEqual(self.last("decrypt_ok", "vendor")["sender"], "motor-01")
         self.assertIsNotNone(node)
+
+    def test_c_device_obeys_only_operator_commands_and_authenticates_events(self):
+        operator = (Path(os.environ["PROVISION_DIR"]) / "operator.key").read_bytes()
+        _, attacker = pq_auth.generate_keypair()
+        now = int(time.time() * 1000)
+        for payload in (b'{"cmd":"offline"}',
+                        common.sign_control(attacker, "vendor", {"cmd": "offline"}, now).encode(),
+                        common.sign_control(operator, "gateway", {"cmd": "offline"}, now).encode(),
+                        common.sign_control(operator, "vendor", {"cmd": "offline"}, now - 10**7).encode()):
+            self.send("_sim/control/vendor", payload)
+        self.assertNotIn("went_offline", self.kinds("vendor"))
+        self.assertEqual(self.kinds("vendor").count("control_rejected"), 4)
+        topic, genuine = base.control("vendor", {"cmd": "offline"})
+        self.send(topic, genuine)
+        self.send(*base.control("vendor", {"cmd": "online"}))
+        self.send(topic, genuine)                                    # replay
+        self.assertEqual(self.kinds("vendor").count("went_offline"), 1)
+        key = (Path(os.environ["PROVISION_DIR"]) / "events" / "vendor.key").read_bytes()
+        mine = [p for t, p in self.bus.queue_log if t == "_sim/events/vendor"]
+        self.assertTrue(mine)
+        self.assertTrue(all(common.open_event(key, p) for p in mine))
 
     # ----------------------------------------------------------------- attacks
     def test_c_rejects_replayed_session_messages(self):
@@ -297,7 +316,7 @@ class InteropTests(unittest.TestCase):
         self.last("credential_replay_rejected", "vendor")
         old = self.bus.recorded("vendor/onboarding-response")[0]
         self.bus.blocked = lambda t: t.endswith("vendor/onboarding-response")
-        self.send("_sim/control/vendor", b'{"cmd":"restart"}')
+        self.send(*base.control("vendor", {"cmd": "restart"}))
         self.bus.blocked = lambda t: False
         onboarded = len(self.bus.seen("onboarded", "vendor"))
         self.send(*old)
@@ -342,11 +361,11 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(self.reasons("vendor")[-1], "bad_signature")
 
     def test_python_rejects_c_insider_attacks(self):
-        self.send("_sim/control/vendor", b'{"cmd":"attack_forge_rekey"}')
+        self.send(*base.control("vendor", {"cmd": "attack_forge_rekey"}))
         self.last("rekey_bad_signature", "gateway"), self.last("rekey_bad_signature", "motor-01")
         self.assertEqual(self.dev["gateway"].lkh[MOTOR].root_key, self.controller.trees[MOTOR].get_root_key())
         accepted = len(self.bus.seen("decrypt_ok", "gateway"))
-        self.send("_sim/control/vendor", b'{"cmd":"attack_impersonate"}')
+        self.send(*base.control("vendor", {"cmd": "attack_impersonate"}))
         self.assertEqual(self.reasons("gateway")[-1], "bad_signature")
         self.assertEqual(len(self.bus.seen("decrypt_ok", "gateway")), accepted)
 
@@ -377,7 +396,7 @@ class InteropTests(unittest.TestCase):
             node.call({"op": "msg", "topic": topic if rng.random() < 0.8 else rng.choice(topics),
                        "payload": b64(bytes(data))})
         self.bus.queue.clear()
-        self.send("_sim/control/vendor", b'{"cmd":"restart"}')     # still alive and able to work
+        self.send(*base.control("vendor", {"cmd": "restart"}))     # still alive and able to work
         self.in_sync("vendor")
 
 
@@ -392,6 +411,7 @@ class AllCSubscribers(InteropTests):
     test_c_rejects_bad_telemetry = test_python_rejects_c_insider_attacks = None
     test_split_join_moving_c_devices_and_many_changes = test_offline_then_resync_and_restart = None
     test_c_device_in_second_branch_and_new_publisher = None
+    test_c_device_obeys_only_operator_commands_and_authenticates_events = None
 
     def test_multi_branch_c_gateway(self):
         self.in_sync("gateway", MOTOR), self.in_sync("gateway", OVEN)

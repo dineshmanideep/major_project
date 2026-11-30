@@ -35,5 +35,22 @@
     "vendor": {
       "subscribe": true
     }
+  },
+  "containers": {
+    "dev-motor-01": [
+      "motor-01"
+    ],
+    "dev-oven-01": [
+      "oven-01"
+    ],
+    "dev-gateway": [
+      "gateway"
+    ],
+    "dev-dashboard": [
+      "dashboard"
+    ],
+    "dev-vendor": [
+      "vendor"
+    ]
   }
 }

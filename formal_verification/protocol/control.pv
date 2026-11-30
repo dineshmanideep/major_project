@@ -1,0 +1,24 @@
+(* Management plane: a device obeys only commands signed by the dashboard operator.
+   Freshness (time window and increasing number) is program state, not modelled. *)
+free vendor, tCTL, offline: bitstring.
+free skOp: skey [private].
+
+event Issued(bitstring, bitstring, bitstring).
+event Obeyed(bitstring, bitstring, bitstring).
+
+query cmd, n: bitstring; event(Obeyed(vendor, cmd, n)) ==> event(Issued(vendor, cmd, n)).
+query cmd, n: bitstring; inj-event(Obeyed(vendor, cmd, n)) ==> inj-event(Issued(vendor, cmd, n)).
+query cmd, n: bitstring; event(Obeyed(vendor, cmd, n)).
+
+let Operator =
+    in(c, cmd: bitstring); new n: bitstring;       (* the attacker may choose which command is issued *)
+    event Issued(vendor, cmd, n); out(c, (cmd, vendor, n, sign((tCTL, vendor, cmd, n), skOp))).
+
+let Device(pkOp: pkey) =
+    in(c, (cmd: bitstring, =vendor, n: bitstring, sg: bitstring));
+    if verify(sg, pkOp, (tCTL, vendor, cmd, n)) then event Obeyed(vendor, cmd, n).
+
+process
+    out(c, spk(skOp));
+    new skE: skey; out(c, skE);          (* a compromised component with its own signing key *)
+    ( !Operator | !Device(spk(skOp)) )

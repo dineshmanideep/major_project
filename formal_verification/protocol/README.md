@@ -4,7 +4,9 @@
 cd formal_verification/protocol
 python3 run.py        # builds ProVerif 2.05 in Docker on first run, then checks everything
 ```
-Last run (30 Nov 2026): **16 models, 41 properties, 16 control tests, all results as expected.**
+Full results: **[PROVERIF_RESULTS.md](PROVERIF_RESULTS.md)** (regenerated on every run).
+A second tool, Scyther, is in [../scyther/](../scyther/SCYTHER_RESULTS.md). It found that the device's
+onboarding signatures named no controller; this is fixed (`controller_binding.pv`, `before_controller_binding.pv`).
 
 `CURRENT` = the protocol as the code implements it now. `BEFORE` = the original, vulnerable design,
 kept as evidence; those queries are **expected to fail**.
@@ -47,6 +49,8 @@ signature behaves the same.
   long sequences of changes.
 - Counter-based replay refusal (key deliveries, resync, telemetry sequence numbers, publisher directory
   updates) is **not** verified by ProVerif; it is covered by tests.
+- The signed hello, signed commands and event MACs are modelled in `hello.pv`, `control.pv`, `events.pv`,
+  without their counters.
 - Single-use of challenges is modelled by the controller creating a fresh one per session; the code's pool of
   up to 8 pending challenges with expiry is not modelled.
 - `credential.pv` assumes the session key established by onboarding.

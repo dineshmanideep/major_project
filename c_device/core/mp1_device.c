@@ -14,6 +14,7 @@
 #define EVENTS "_sim/events"
 #define RESYNC_COOLDOWN_US 5000000
 #define MAINTENANCE_US 3000000
+#define CONTROL_WINDOW_MS 300000
 
 typedef struct {
     char sender[MP1_NAME_LEN];
@@ -41,12 +42,14 @@ typedef struct {
 
 struct mp1_device {
     mp1_config cfg;
+    char controller_id[65];            /* SHA-256 of the pinned controller key; our signatures name it */
     mp1_transport io;
     uint8_t kem_pk[MP1_KEM_PK_LEN], kem_sk[MP1_KEM_SK_LEN];
     int has_session;
     uint8_t session[32];
     char challenge[129];               /* onboarding challenge awaiting an answer, or "" */
     int64_t update_seen, resync_counter, sequence;
+    int64_t hello_issued, control_own, control_all;      /* replay protection, survive restart() */
     branch_state branches[MP1_MAX_BRANCHES];
     replay_slot replay[MP1_REPLAY_SLOTS];
     int64_t replay_clock;
@@ -79,6 +82,7 @@ static cJSON *event_new(mp1_device *d, const char *kind) {
     return e;
 }
 
+/* the event travels as {"body": <json text>, "mac": HMAC(event key, text)} */
 static void event_send(mp1_device *d, cJSON *e) {
     char topic[MP1_NAME_LEN + 32];
     snprintf(topic, sizeof(topic), "%s/%s", EVENTS, d->cfg.device_id);
@@ -91,7 +95,19 @@ static void event_send(mp1_device *d, cJSON *e) {
             mp1_log("%s: %s %s", d->cfg.device_id, kind->valuestring,
                     cJSON_IsString(detail) ? detail->valuestring : "");
     }
-    send_json(d, topic, e, 0);
+    char *body = mp1_canon_json(e);
+    cJSON_Delete(e);
+    if (!body) return;
+    uint8_t mac[32];
+    char hex[65];
+    if (mp1_hmac_sha256(d->cfg.event_key, 32, (const uint8_t *)body, strlen(body), mac) == 0) {
+        for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", mac[i]);
+        cJSON *wrapper = cJSON_CreateObject();
+        cJSON_AddStringToObject(wrapper, "body", body);
+        cJSON_AddStringToObject(wrapper, "mac", hex);
+        send_json(d, topic, wrapper, 0);
+    }
+    free(body);
 }
 
 static void emit(mp1_device *d, const char *kind) { event_send(d, event_new(d, kind)); }
@@ -271,11 +287,21 @@ static void device_topic(mp1_device *d, const char *leaf, char *out, size_t size
     snprintf(out, size, "%s/%s/%s", BOOTSTRAP, d->cfg.device_id, leaf);
 }
 
+/* step 1: signed and strictly increasing, so nobody else can ask for challenges */
 static void send_hello(mp1_device *d) {
     char topic[MP1_NAME_LEN + 48];
+    int64_t now = mp1_epoch_ms();
+    d->hello_issued = now > d->hello_issued ? now : d->hello_issued + 1;
     cJSON *m = cJSON_CreateObject();
-    cJSON_AddNumberToObject(m, "v", 2);
     cJSON_AddStringToObject(m, "device_id", d->cfg.device_id);
+    cJSON_AddNumberToObject(m, "issued", (double)d->hello_issued);
+    cJSON_AddStringToObject(m, "controller", d->controller_id);       /* signed, not sent */
+    char *signature = sign_content(d, "onboard-hello", m);
+    cJSON_DeleteItemFromObjectCaseSensitive(m, "controller");
+    if (!signature) { cJSON_Delete(m); return; }
+    cJSON_AddNumberToObject(m, "v", 2);
+    cJSON_AddStringToObject(m, "signature", signature);
+    free(signature);
     device_topic(d, "onboarding-hello", topic, sizeof(topic));
     send_json(d, topic, m, 1);
 }
@@ -289,9 +315,11 @@ static void handle_challenge(mp1_device *d, const cJSON *m) {
     cJSON_AddStringToObject(request, "device_id", d->cfg.device_id);
     cJSON_AddStringToObject(request, "challenge", d->challenge);
     add_b64(request, "kem_public_key", d->kem_pk, MP1_KEM_PK_LEN);
+    cJSON_AddStringToObject(request, "controller", d->controller_id);  /* signed, not sent */
     int64_t started = mp1_mono_us();
     char *signature = sign_content(d, "onboard-request", request);
     int64_t sign_us = mp1_mono_us() - started;
+    cJSON_DeleteItemFromObjectCaseSensitive(request, "controller");
     if (!signature) { cJSON_Delete(request); emit_text(d, "onboard_failed", "error", "signing failed", NULL, NULL); return; }
     cJSON_AddNumberToObject(request, "v", 2);
     cJSON_AddStringToObject(request, "signature", signature);
@@ -840,7 +868,29 @@ static void report(mp1_device *d) {
         if (d->branches[i].held) emit_credential(d, "credential_installed", &d->branches[i], -1);
 }
 
-static void handle_control(mp1_device *d, const cJSON *m) {
+/* only fresh commands signed by the operator and addressed to this topic */
+static int control_is_genuine(mp1_device *d, const char *target_topic, cJSON *m) {
+    cJSON *signature = cJSON_DetachItemFromObjectCaseSensitive(m, "signature");
+    const char *target = get_string(m, "target");
+    int64_t issued = 0;
+    int ok = cJSON_IsString(signature) && target && strcmp(target, target_topic) == 0
+             && get_int(m, "issued", &issued) == 0;
+    if (ok) {
+        int64_t *last = strcmp(target, "all") == 0 ? &d->control_all : &d->control_own;
+        int64_t age = mp1_epoch_ms() - issued;
+        ok = age < CONTROL_WINDOW_MS && age > -CONTROL_WINDOW_MS && issued > *last
+             && verify_content(d->cfg.operator_key, "control", m, signature->valuestring);
+        if (ok) *last = issued;
+    }
+    cJSON_Delete(signature);
+    return ok;
+}
+
+static void handle_control(mp1_device *d, const char *target_topic, cJSON *m) {
+    if (!m || !control_is_genuine(d, target_topic, m)) {
+        emit_text(d, "control_rejected", "reason", "not a fresh command signed by the operator", NULL, NULL);
+        return;
+    }
     const char *cmd = get_string(m, "cmd");
     if (!cmd) return;
     if (!strcmp(cmd, "offline")) mp1_device_set_offline(d, 1);
@@ -873,6 +923,9 @@ mp1_device *mp1_device_create(const mp1_config *config, const mp1_transport *tra
     if (!d) return NULL;
     d->cfg = *config;
     d->io = *transport;
+    uint8_t digest[32];
+    mp1_sha256(d->cfg.controller_key, MP1_SIG_PK_LEN, digest);
+    for (int i = 0; i < 32; i++) snprintf(d->controller_id + 2 * i, 3, "%02x", digest[i]);
     d->sequence = mp1_epoch_ms();             /* restart-safe, strictly increasing */
     reset_secrets(d);
     return d;
@@ -907,7 +960,7 @@ void mp1_device_on_message(mp1_device *d, const char *topic, const uint8_t *data
     const size_t boot = strlen(BOOTSTRAP), control = strlen(CONTROL);
     if (strncmp(topic, CONTROL "/", control + 1) == 0) {
         cJSON *m = parse(data, len);
-        if (m) handle_control(d, m);
+        handle_control(d, topic + control + 1, m);
         cJSON_Delete(m);
         return;
     }

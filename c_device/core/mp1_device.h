@@ -39,6 +39,8 @@ typedef struct {
     int interval_ms;
     uint8_t secret_key[MP1_SIG_SK_LEN];               /* ML-DSA identity key */
     uint8_t controller_key[MP1_SIG_PK_LEN];
+    uint8_t operator_key[MP1_SIG_PK_LEN];             /* signs simulation commands */
+    uint8_t event_key[32];                            /* authenticates our dashboard events */
 } mp1_config;
 
 typedef struct mp1_device mp1_device;

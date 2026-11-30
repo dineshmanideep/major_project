@@ -69,6 +69,12 @@ int main(void) {
             pk = mp1_b64_decode(str(c, "controller"), &n);
             if (pk && n == MP1_SIG_PK_LEN) memcpy(cfg.controller_key, pk, n);
             free(pk);
+            pk = mp1_b64_decode(str(c, "operator"), &n);
+            if (pk && n == MP1_SIG_PK_LEN) memcpy(cfg.operator_key, pk, n);
+            free(pk);
+            pk = mp1_b64_decode(str(c, "event_key"), &n);
+            if (pk && n == 32) memcpy(cfg.event_key, pk, n);
+            free(pk);
             mp1_transport t = {h_publish, h_subscribe, NULL, NULL, NULL};
             mp1_device_destroy(device);
             device = mp1_device_create(&cfg, &t);

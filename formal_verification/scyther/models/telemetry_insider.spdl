@@ -1,0 +1,28 @@
+/* Signed telemetry, malicious group member: the group key is public. Can it speak
+   as the publisher? */
+usertype SessionKey, Label;
+const tMessage: Label;
+const topic: Nonce;
+const groupkey: SessionKey;
+hashfunction kdf;
+
+protocol TelemetryInsider(P, S)
+{
+  role P
+  {
+    fresh seq, reading: Nonce;
+    send_1(P, S, seq, {reading}kdf(groupkey, topic),
+           {tMessage, topic, P, seq, {reading}kdf(groupkey, topic)}sk(P));
+    claim_P1(P, Reachable);
+  }
+  role S
+  {
+    var seq, reading: Nonce;
+    recv_1(P, S, seq, {reading}kdf(groupkey, topic),
+           {tMessage, topic, P, seq, {reading}kdf(groupkey, topic)}sk(P));
+    claim_S1(S, Alive);
+    claim_S2(S, Niagree);
+    claim_S3(S, Nisynch);
+    claim_S4(S, Reachable);
+  }
+}

@@ -1,0 +1,24 @@
+(* Dashboard events carry a MAC under a per-component key derived from a master
+   secret. A compromised component (its key is given away) cannot speak for another. *)
+free vendor, gateway, tEVENT: bitstring.
+free master: key [private].
+fun mac(key, bitstring): bitstring.
+
+event Sent(bitstring, bitstring).
+event Accepted(bitstring, bitstring).
+
+query body: bitstring; event(Accepted(vendor, body)) ==> event(Sent(vendor, body)).
+query body: bitstring; inj-event(Accepted(vendor, body)) ==> inj-event(Sent(vendor, body)).
+query body: bitstring; event(Accepted(vendor, body)).
+query attacker(master).
+
+let Vendor = new body: bitstring; event Sent(vendor, body);
+    out(c, (vendor, body, mac(kdf(master, vendor), (tEVENT, body)))).
+
+let Dashboard =
+    in(c, (=vendor, body: bitstring, m: bitstring));
+    if m = mac(kdf(master, vendor), (tEVENT, body)) then event Accepted(vendor, body).
+
+process
+    out(c, kdf(master, gateway));        (* the gateway is compromised: its event key leaks *)
+    ( !Vendor | !Dashboard )

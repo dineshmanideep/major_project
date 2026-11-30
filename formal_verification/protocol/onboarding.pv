@@ -23,7 +23,7 @@ let Device(pkC: pkey) =
     out(c, (hello, dev));
     in(c, ch: bitstring);
     event DevRequest(dev, pk, ch);
-    out(c, (dev, pk, sign((tREQ, dev, ch, pk), skD)));
+    out(c, (dev, pk, sign((tREQ, dev, pkC, ch, pk), skD)));
     in(c, (=dev, ct: bitstring, sg: bitstring));
     if verify(sg, pkC, (tRESP, dev, ch, pk, ct)) then
     let k = skdf(decaps(ct, sk), (dev, ch)) in
@@ -31,10 +31,11 @@ let Device(pkC: pkey) =
     new nc: bitstring; out(c, aead(probeDev, k, nc, dev)).
 
 let Controller(pkD: pkey) =
+    let me = spk(skC) in
     in(c, (=hello, =dev));
     new ch: bitstring; out(c, ch);
     in(c, (=dev, pk: kempk, sg: bitstring));
-    if verify(sg, pkD, (tREQ, dev, ch, pk)) then
+    if verify(sg, pkD, (tREQ, dev, me, ch, pk)) then
     new r: bitstring; let ct = encct(pk, r) in
     let k = skdf(encss(pk, r), (dev, ch)) in
     event CtrlAccept(dev, pk, ch); event CtrlKey(dev, k);

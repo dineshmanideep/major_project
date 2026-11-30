@@ -8,15 +8,15 @@ their own containers; only newly added ones live here.
 
 from __future__ import annotations
 
+import base64
 import re
 import threading
 from http.server import ThreadingHTTPServer
 from typing import Any
 
-from sim.common import (
-    PROVISION_DIR, JsonHandler, load_topology, post_json, save_identity,
-)
-from sim.device import Device
+from sim.common import PROVISION_DIR, JsonHandler, derive_event_key, load_public, load_token, load_topology, post_json
+from sim.device import Device, DeviceSecrets
+from src import pq_auth
 
 CONTROLLER_URL = "http://controller:8080"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -30,6 +30,8 @@ class Host:
         self.topology = load_topology()
         self.devices: dict[str, Device] = {}
         self.lock = threading.Lock()
+        self.token = load_token("control")
+        self.event_master = (PROVISION_DIR / "events" / "host.key").read_bytes()
 
     def add(self, device_id: str, branch: str, role: str) -> dict[str, Any]:
         if not isinstance(device_id, str) or not NAME.fullmatch(device_id) or device_id in RESERVED:
@@ -43,20 +45,23 @@ class Host:
                 raise ValueError(f"{device_id} already exists")
             if len(self.devices) >= MAX_DYNAMIC:
                 raise ValueError("too many added devices; reset the simulation")
-            save_identity(PROVISION_DIR / "devices", device_id)
+            public_key, secret_key = pq_auth.generate_keypair()      # the secret never leaves this process
             publish = None
             if role in ("publisher", "both"):
                 publish = {"branch": branch, "topic": f"{branch}/{device_id}/reading", "interval": 2}
             code, body = post_json(CONTROLLER_URL + "/join",
                                    {"device_id": device_id, "branch": branch, "fresh": True,
-                                    "publish_topic": publish["topic"] if publish else None})
+                                    "publish_topic": publish["topic"] if publish else None,
+                                    "public_key": base64.b64encode(public_key).decode()}, token=self.token)
             if code != 200:
                 raise ValueError(body.get("error", "controller refused the join"))
             topology = {
                 "branches": {branch: [device_id]},
                 "devices": {device_id: {"publish": publish, "subscribe": role in ("subscriber", "both")}},
             }
-            device = Device(device_id, topology)
+            device = Device(device_id, topology, DeviceSecrets(
+                secret_key, load_public(PROVISION_DIR / "controller.pub"),
+                load_public(PROVISION_DIR / "operator.pub"), derive_event_key(self.event_master, device_id)))
             self.devices[device_id] = device
             device.start()
         return {**body, "created": True, "role": role}
@@ -75,9 +80,13 @@ def main() -> None:
 
     class Handler(JsonHandler):
         def do_GET(self) -> None:  # noqa: N802
+            if not self.has_token(host.token):
+                return self.send_json(401, {"error": "token required"})
             self.send_json(200, {"devices": sorted(host.devices)})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self.has_token(host.token):
+                return self.send_json(401, {"error": "token required"})
             try:
                 body = self.read_json()
                 if self.path == "/devices":

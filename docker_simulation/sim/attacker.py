@@ -15,7 +15,9 @@ import time
 from http.server import ThreadingHTTPServer
 from typing import Any
 
-from sim.common import EventEmitter, JsonHandler, connect_with_retry, new_client
+from sim.common import (
+    CONTROL, EVENTS, EventEmitter, JsonHandler, connect_with_retry, load_event_key, load_token, new_client,
+)
 from src.message_envelope import serialise_envelope
 
 
@@ -24,7 +26,7 @@ class Attacker:
         self.client = new_client("attacker")
         self.client.on_connect = lambda c, *a: c.subscribe("#", 0)
         self.client.on_message = self._sniff
-        self.events = EventEmitter(self.client, "attacker")
+        self.events = EventEmitter(self.client, "attacker", load_event_key("attacker"))
         self.captured: dict[str, bytes] = {}
         self.sniffed = 0
         self.lock = threading.Lock()
@@ -52,6 +54,16 @@ class Attacker:
             with self.lock:
                 self.captured, self.sniffed = {}, 0
             return {"attack": kind}
+        if kind == "fake_command":  # unsigned "go offline" for a device
+            self.client.publish(f"{CONTROL}/gateway", json.dumps(
+                {"cmd": "offline", "target": "gateway", "issued": int(time.time() * 1000), "signature": "AAAA"}), qos=1)
+            self.events.emit("attack", attack=kind, topic=f"{CONTROL}/gateway")
+            return {"attack": kind, "topic": f"{CONTROL}/gateway"}
+        if kind == "fake_event":  # pretend to be the gateway towards the dashboard
+            body = json.dumps({"ts": time.time(), "source": "gateway", "kind": "went_offline"})
+            self.client.publish(f"{EVENTS}/gateway", json.dumps({"body": body, "mac": "0" * 64}), qos=0)
+            self.events.emit("attack", attack=kind, topic=f"{EVENTS}/gateway")
+            return {"attack": kind, "topic": f"{EVENTS}/gateway"}
         chosen, payload = self._pick(topic)
         if kind == "replay":  # exact copy of a valid packet
             self.client.publish(chosen, payload, qos=0)
@@ -89,11 +101,17 @@ def main() -> None:
     attacker = Attacker()
     attacker.start()
 
+    token = load_token("attacker")
+
     class Handler(JsonHandler):
         def do_GET(self) -> None:  # noqa: N802
+            if not self.has_token(token):
+                return self.send_json(401, {"error": "token required"})
             self.send_json(200, attacker.state())
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self.has_token(token):
+                return self.send_json(401, {"error": "token required"})
             try:
                 body = self.read_json()
                 self.send_json(200, attacker.attack(body["attack"], body.get("topic")))

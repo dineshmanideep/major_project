@@ -179,6 +179,7 @@
         <h2>Attacker</h2>
         <div class="row">Target topic <select id="atkTopic"></select></div>
         <div class="row"><button data-attack="replay">Replay</button><button data-attack="tamper">Tamper</button><button data-attack="redirect">Redirect topic</button><button data-attack="forge">Forge</button></div>
+        <div class="row">Against the management side <button data-attack="fake_command">Fake "go offline" command</button><button data-attack="fake_event">Fake dashboard event</button></div>
         <div class="mut" id="atkInfo"></div>
         <h3>Rejections by reason</h3><div id="rejects"></div>
       </div>
@@ -223,7 +224,7 @@ function toast(text, bad) {
   const t = $("toast"); t.textContent = text; t.className = bad ? "err" : ""; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, bad ? 8000 : 4500);
 }
-async function getJson(url) { const r = await fetch(url); if (!r.ok) throw new Error((await r.json()).error || r.status); return r.json(); }
+async function getJson(url) { const r = await fetch(url); if (r.status === 401) location.reload(); if (!r.ok) throw new Error((await r.json()).error || r.status); return r.json(); }
 async function post(path, body, success) {
   try {
     const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
@@ -265,6 +266,7 @@ const REASONS = {
 function describe(e) {
   const who = e.source, dev = e.device;
   switch (e.kind) {
+    case "control_rejected": return `${who} ignored a command: ${e.reason}.`;
     case "rekey_bad_signature": return `${who} rejected a rekey message on ${e.branch}: ${e.error}.`;
     case "insider_attack": return `${who} (insider) attempted to ${e.attack} on ${e.branch}.`;
     case "insider_attack_skipped": return `${who} could not run the insider attack: ${e.reason}.`;
@@ -296,8 +298,8 @@ function describe(e) {
 function renderHeader() {
   const lat = S.e2e_latency_ms, t = S.totals;
   set("kpi", [["devices", S.devices.length], ["published", t.published], ["decrypted", t.decrypt_ok], ["rejected", t.decrypt_reject],
-    ["ms median latency", fmt(lat.p50)], ["ms p95", fmt(lat.p95)]].map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join(""));
-  const notable = ["rekey_bad_signature","insider_attack","insider_attack_skipped","rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
+    ["ms median latency", fmt(lat.p50)], ["ms p95", fmt(lat.p95)], ["forged events dropped", S.forged_events]].map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join(""));
+  const notable = ["control_rejected","rekey_bad_signature","insider_attack","insider_attack_skipped","rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
   const seen = new Set(), lines = [];
   for (let i = events.length - 1; i >= 0 && lines.length < 3; i--) {
     const e = events[i]; if (!notable.includes(e.kind)) continue;

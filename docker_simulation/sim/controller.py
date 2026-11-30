@@ -28,8 +28,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pqcrypto.kem import ml_kem_512
 
 from sim.common import (
-    BOOTSTRAP, CONTROL, PROVISION_DIR, EventEmitter, JsonHandler, apply_netem, connect_with_retry,
-    fingerprint, load_private, load_public, load_topology, new_client, session_aad, session_key,
+    BOOTSTRAP, CONTROL, PROVISION_DIR, ControlGuard, EventEmitter, JsonHandler, apply_netem,
+    connect_with_retry, fingerprint, load_event_key, load_private, load_public, load_token, load_topology,
+    new_client, session_aad, session_key,
 )
 from src import pq_auth
 from src.lkh_tree import LkhError, LkhTree
@@ -43,13 +44,16 @@ class Controller:
         self.lock = threading.RLock()
         self.topology = topology
         self.identity = load_private(PROVISION_DIR / "controller.key")
+        self.controller_id = pq_auth.key_id(load_public(PROVISION_DIR / "controller.pub"))
+        self.guard = ControlGuard(load_public(PROVISION_DIR / "operator.pub"))
+        self.api_token = load_token("control")
         self._build()
         self._scaling: list[dict[str, int]] | None = None
 
         self.client = new_client("controller")
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
-        self.events = EventEmitter(self.client, "controller")
+        self.events = EventEmitter(self.client, "controller", load_event_key("controller"))
         self.ready = False
 
     def _build(self) -> None:
@@ -68,6 +72,7 @@ class Controller:
         self.sessions: dict[str, bytes] = {}
         self.acks: set[tuple[str, str, int]] = set()
         self.challenges: dict[str, dict[str, float]] = {}
+        self.hello_seen: dict[str, int] = {}
         self.update_counter: dict[str, int] = {}
         self.resync_seen: dict[str, int] = {}
         self.publish_topic = {d: c["publish"]["topic"] for d, c in topology["devices"].items() if c.get("publish")}
@@ -99,13 +104,13 @@ class Controller:
     def _on_message(self, client, userdata, msg) -> None:  # type: ignore[no-untyped-def]
         parts = msg.topic.split("/")
         if msg.topic.startswith(f"{CONTROL}/"):
-            return self._handle_control(msg.payload)
+            return self._handle_control(msg.topic, msg.payload)
         if len(parts) != 3 or parts[0] != BOOTSTRAP:
             return
         device_id, kind = parts[1], parts[2]
         try:
             if kind == "onboarding-hello":
-                self._handle_hello(device_id)
+                self._handle_hello(device_id, msg.payload)
             elif kind == "onboarding-request":
                 self._handle_onboarding(device_id, msg.payload)
             elif kind == "branch-key-ack":
@@ -115,9 +120,12 @@ class Controller:
         except Exception as exc:  # noqa: BLE001 - never crash the network loop
             self.events.emit("controller_error", device=device_id, handler=kind, error=str(exc))
 
-    def _handle_control(self, payload: bytes) -> None:
+    def _handle_control(self, topic: str, payload: bytes) -> None:
+        command = self.guard.accept(topic, payload)
+        if command is None:
+            self.events.emit("control_rejected", reason="not a fresh command signed by the operator")
+            return
         try:
-            command = json.loads(payload)
             cmd = command.get("cmd")
             if cmd == "netem":
                 self.events.emit("netem_applied", setting=apply_netem(command))
@@ -129,11 +137,22 @@ class Controller:
             self.events.emit("netem_failed", error=str(exc))
 
     # ------------------------------------------------------------- onboarding
-    def _handle_hello(self, device_id: str) -> None:
-        """Step 1: hand out a fresh, single-use challenge."""
+    def _handle_hello(self, device_id: str, payload: bytes) -> None:
+        """Step 1: hand out a fresh, single-use challenge, but only to the device itself."""
         if device_id not in self.device_pub:
             self.events.emit("onboard_rejected", device=device_id, reason="unknown device")
             return
+        try:
+            data = json.loads(payload)
+            signed = {"device_id": device_id, "controller": self.controller_id, "issued": data["issued"]}
+            if not isinstance(data["issued"], int) or data["issued"] <= self.hello_seen.get(device_id, 0):
+                raise ValueError("old or repeated hello")
+            if not pq_auth.verify(self.device_pub[device_id], "onboard-hello", signed, data["signature"]):
+                raise ValueError("bad signature")
+        except (ValueError, KeyError, TypeError) as exc:
+            self.events.emit("onboard_rejected", device=device_id, reason=f"invalid hello: {exc}")
+            return
+        self.hello_seen[device_id] = data["issued"]
         challenge = os.urandom(24).hex()
         with self.lock:
             now = time.time()
@@ -153,7 +172,9 @@ class Controller:
             data = json.loads(payload)
             challenge, kem_b64 = data["challenge"], data["kem_public_key"]
             signed = {"device_id": device_id, "challenge": challenge, "kem_public_key": kem_b64}
-            if not pq_auth.verify(self.device_pub[device_id], "onboard-request", signed, data["signature"]):
+            # the device must have signed this request for *this* controller
+            if not pq_auth.verify(self.device_pub[device_id], "onboard-request",
+                                  {**signed, "controller": self.controller_id}, data["signature"]):
                 raise ValueError("bad signature")
             kem_public = base64.b64decode(kem_b64, validate=True)
         except (ValueError, KeyError, TypeError) as exc:
@@ -328,24 +349,34 @@ class Controller:
             result = self._broadcast(branch, device_id, op, package, before_count, removed=[device_id])
         return {**result, "revoked": device_id}
 
-    def join(self, branch: str, device_id: str, fresh: bool = False,
-             publish_topic: str | None = None) -> dict[str, Any]:
+    def join(self, branch: str, device_id: str, fresh: bool = False, publish_topic: str | None = None,
+             public_key: str | None = None) -> dict[str, Any]:
+        """``fresh`` registers a newly created device; its public key comes with the request."""
         with self.lock:
             tree = self.trees.get(branch)
             if tree is None:
                 raise ValueError(f"unknown branch {branch}")
             if not isinstance(device_id, str) or not device_id or "/" in device_id:
                 raise ValueError("invalid device id")
-            public_path = PROVISION_DIR / "devices" / f"{device_id}.pub"
-            if not public_path.is_file():
+            if fresh:
+                if device_id in self.topology["devices"]:
+                    raise ValueError("the identity of a provisioned device cannot be replaced")
+                try:
+                    new_key = base64.b64decode(public_key or "", validate=True)
+                except ValueError as exc:
+                    raise ValueError("invalid public key") from exc
+                if len(new_key) != pq_auth.PUBLIC_KEY_SIZE:
+                    raise ValueError("a new device needs its ML-DSA public key")
+            elif device_id not in self.device_pub:
                 raise ValueError(f"{device_id} has no provisioned identity")
             before_count, before = len(tree.members), self._snapshot(tree)
             try:
                 _, package, displaced = tree.add_member(device_id)
             except LkhError as exc:
                 raise ValueError(str(exc)) from exc
-            self.device_pub[device_id] = load_public(public_path)
             if fresh:
+                self.device_pub[device_id] = new_key
+                self.hello_seen.pop(device_id, None)
                 self.publish_topic.pop(device_id, None)
                 if isinstance(publish_topic, str) and publish_topic.startswith(branch + "/"):
                     self.publish_topic[device_id] = publish_topic
@@ -424,6 +455,8 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
             try:
                 if url.path == "/health":
                     self.send_json(200 if controller.ready else 503, {"ready": controller.ready})
+                elif not self.has_token(controller.api_token):
+                    self.send_json(401, {"error": "controller API token required"})
                 elif url.path == "/state":
                     self.send_json(200, controller.state())
                 elif url.path == "/op":
@@ -437,13 +470,15 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
                 self.send_json(400, {"error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self.has_token(controller.api_token):
+                return self.send_json(401, {"error": "controller API token required"})
             try:
                 body = self.read_json()
                 if self.path == "/revoke":
                     self.send_json(200, controller.revoke(body["branch"], body["device_id"]))
                 elif self.path == "/join":
                     self.send_json(200, controller.join(body["branch"], body["device_id"], bool(body.get("fresh")),
-                                                        body.get("publish_topic")))
+                                                        body.get("publish_topic"), body.get("public_key")))
                 elif self.path == "/refresh":
                     self.send_json(200, controller.refresh(body["branch"]))
                 elif self.path == "/reset":

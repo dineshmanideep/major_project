@@ -6,17 +6,22 @@ and forwards user actions to the controller, device host, attacker and devices.
 
 from __future__ import annotations
 
+import hmac
 import json
 import random
 import threading
 import time
 from collections import Counter, deque
+from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
-from sim.common import CONTROL, EVENTS, JsonHandler, connect_with_retry, load_topology, new_client, post_json
+from sim.common import (
+    CONTROL, EVENTS, PROVISION_DIR, JsonHandler, connect_with_retry, derive_event_key, load_private, load_token,
+    load_topology, new_client, open_event, post_json, sign_control,
+)
 
 CONTROLLER_URL = "http://controller:8080"
 ATTACKER_URL = "http://attacker:8081"
@@ -34,6 +39,13 @@ class Collector:
         self.next_event_id = 1
         self.run_id = int(time.time())
         self.ready = False
+        self.static = set(load_topology()["devices"]) | {"controller", "attacker"}
+        self.event_master = (PROVISION_DIR / "events" / "master.key").read_bytes()
+        self.host_master = (PROVISION_DIR / "events" / "host.key").read_bytes()
+        self.operator = load_private(PROVISION_DIR / "operator.key")
+        self.issued = 0
+        self.seen_macs: deque = deque(maxlen=20000)
+        self.seen_set: set = set()
         self.clear()
         self.client = new_client("dashboard")
         self.client.on_connect = self._on_connect
@@ -52,13 +64,33 @@ class Collector:
             self.wire: deque = deque(maxlen=30)
             self.bootstrap: deque = deque(maxlen=30)
             self.controller_netem = "cleared"
+            self.forged_events = 0
 
     def start(self) -> None:
         connect_with_retry(self.client)
         self.client.loop_start()
 
     def control(self, target: str, command: dict[str, Any]) -> None:
-        self.client.publish(f"{CONTROL}/{target}", json.dumps(command), qos=1)
+        with self.lock:
+            self.issued = max(self.issued + 1, int(time.time() * 1000))
+            message = sign_control(self.operator, target, command, self.issued)
+            self.client.publish(f"{CONTROL}/{target}", message, qos=1)
+
+    def _authentic_event(self, source: str, payload: bytes) -> dict[str, Any] | None:
+        """Only events carrying the source's own MAC, once, are believed."""
+        master = self.event_master if source in self.static else self.host_master
+        event = open_event(derive_event_key(master, source), payload)
+        if event is None or event.get("source") != source:
+            return None
+        with self.lock:
+            mark = bytes(payload)
+            if mark in self.seen_set:
+                return None
+            if len(self.seen_macs) == self.seen_macs.maxlen:
+                self.seen_set.discard(self.seen_macs[0])
+            self.seen_macs.append(mark)
+            self.seen_set.add(mark)
+        return event
 
     def _on_connect(self, client, userdata, flags, rc, props=None) -> None:  # type: ignore[no-untyped-def]
         client.subscribe("#", 0)
@@ -70,7 +102,12 @@ class Collector:
         topic = msg.topic
         try:
             if topic.startswith(EVENTS + "/"):
-                self._on_event(json.loads(msg.payload))
+                event = self._authentic_event(topic[len(EVENTS) + 1:], msg.payload)
+                if event is None:
+                    with self.lock:
+                        self.forged_events += 1
+                else:
+                    self._on_event(event)
             elif topic.startswith("_bootstrap/"):
                 with self.lock:
                     self.bootstrap.append({"ts": time.time(), "topic": topic, "bytes": len(msg.payload)})
@@ -228,6 +265,7 @@ class Collector:
                 "wire": list(self.wire)[-12:],
                 "bootstrap": list(self.bootstrap)[-12:],
                 "controller_netem": self.controller_netem,
+                "forged_events": self.forged_events,
                 "events": [e for e in self.events if e["id"] > since][-300:],
             }
 
@@ -242,7 +280,8 @@ class Collector:
 class Experiment:
     """Batch revocations (optionally re-adding each device) to collect data."""
 
-    def __init__(self, collector: Collector) -> None:
+    def __init__(self, collector: Collector, controller_call: Any) -> None:
+        self.controller_call = controller_call
         self.collector = collector
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
@@ -255,7 +294,7 @@ class Experiment:
                 raise ValueError("an experiment is already running")
             if not 1 <= count <= 200:
                 raise ValueError("count must be between 1 and 200")
-            code, state = post_json(CONTROLLER_URL + "/state", None)
+            code, state = self.controller_call("/state")
             if code != 200 or branch not in state.get("branches", {}):
                 raise ValueError("unknown branch or controller unavailable")
             self.stop.clear()
@@ -289,7 +328,7 @@ class Experiment:
                 if self.stop.is_set():
                     message = "stopped"
                     break
-                code, state = post_json(CONTROLLER_URL + "/state", None)
+                code, state = self.controller_call("/state")
                 if code != 200:
                     message = "controller unavailable"
                     break
@@ -301,13 +340,13 @@ class Experiment:
                     message = "stopped: the branch needs at least 3 members (one removable and online)"
                     break
                 victim = rng.choice(online)
-                code, result = post_json(CONTROLLER_URL + "/revoke", {"branch": branch, "device_id": victim})
+                code, result = self.controller_call("/revoke", {"branch": branch, "device_id": victim})
                 if code != 200:
                     message = "revoke failed: " + str(result.get("error"))
                     break
                 timeouts += not self._wait_converged(branch, result["key_version"])
                 if rejoin:
-                    code, result = post_json(CONTROLLER_URL + "/join", {"branch": branch, "device_id": victim})
+                    code, result = self.controller_call("/join", {"branch": branch, "device_id": victim})
                     if code != 200:
                         message = "re-add failed: " + str(result.get("error"))
                         break
@@ -325,22 +364,34 @@ class Experiment:
 class App:
     def __init__(self) -> None:
         self.collector = Collector()
-        self.experiment = Experiment(self.collector)
+        self.experiment = Experiment(self.collector, self.controller_call)
         self.topology = load_topology()
+        self.operator_token = load_token("operator")
+        self.control_token = load_token("control")
+        self.attacker_token = load_token("attacker")
+
+    def controller_call(self, path: str, body: dict[str, Any] | None = None, timeout: float = 10) -> tuple[int, Any]:
+        return post_json(CONTROLLER_URL + path, body, timeout, token=self.control_token)
+
+    def host_call(self, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
+        return post_json(DEVICEHOST_URL + path, body, token=self.control_token)
+
+    def attacker_call(self, body: dict[str, Any] | None = None) -> tuple[int, Any]:
+        return post_json(ATTACKER_URL + "/", body, token=self.attacker_token)
 
     # each action returns (http status, body)
     def revoke(self, body: dict[str, Any]) -> tuple[int, Any]:
-        return post_json(CONTROLLER_URL + "/revoke", {"branch": body["branch"], "device_id": body["device_id"]})
+        return self.controller_call("/revoke", {"branch": body["branch"], "device_id": body["device_id"]})
 
     def join(self, body: dict[str, Any]) -> tuple[int, Any]:
         device_id, branch = str(body["device_id"]).strip(), body["branch"]
-        code, hosted = post_json(DEVICEHOST_URL + "/", None)
+        code, hosted = self.host_call("/")
         if code != 200:
             return code, hosted
         if device_id in self.topology["devices"] or device_id in hosted["devices"]:
-            return post_json(CONTROLLER_URL + "/join", {"branch": branch, "device_id": device_id})
-        return post_json(DEVICEHOST_URL + "/devices",
-                         {"device_id": device_id, "branch": branch, "role": body.get("role", "subscriber")})
+            return self.controller_call("/join", {"branch": branch, "device_id": device_id})
+        return self.host_call("/devices",
+                              {"device_id": device_id, "branch": branch, "role": body.get("role", "subscriber")})
 
     def device_command(self, body: dict[str, Any]) -> tuple[int, Any]:
         device_id, cmd = body["device_id"], body["cmd"]
@@ -352,13 +403,13 @@ class App:
         return 200, {"sent": cmd, "device_id": device_id}
 
     def refresh(self, body: dict[str, Any]) -> tuple[int, Any]:
-        return post_json(CONTROLLER_URL + "/refresh", {"branch": body["branch"]})
+        return self.controller_call("/refresh", {"branch": body["branch"]})
 
     def netem(self, body: dict[str, Any]) -> tuple[int, Any]:
         target = body["target"]
         if target not in ("all", "controller") and target not in self.collector.devices:
             return 400, {"error": "unknown target"}
-        delay, loss = int(body.get("delay_ms", 0)), float(body.get("loss_pct", 0))
+        delay, loss = int(body.get("delay_ms", 0)), int(body.get("loss_pct", 0))
         if not (0 <= delay <= 2000 and 0 <= loss <= 30):
             return 400, {"error": "delay must be 0-2000 ms and loss 0-30 %"}
         self.collector.control(target, {"cmd": "netem", "delay_ms": delay, "loss_pct": loss})
@@ -366,9 +417,9 @@ class App:
 
     def reset(self) -> tuple[int, Any]:
         self.experiment.cancel()
-        for url, body in ((DEVICEHOST_URL + "/reset", {}), (CONTROLLER_URL + "/reset", {}),
-                          (ATTACKER_URL + "/", {"attack": "reset"})):
-            code, out = post_json(url, body)
+        for call in (lambda: self.host_call("/reset", {}), lambda: self.controller_call("/reset", {}),
+                     lambda: self.attacker_call({"attack": "reset"})):
+            code, out = call()
             if code != 200:
                 return code, out
         self.collector.clear()
@@ -377,31 +428,54 @@ class App:
         return 200, {"reset": True}
 
 
+LOGIN_PAGE = b"""<!doctype html><meta charset="utf-8"><title>MP-1 login</title><link rel="icon" href="data:,">
+<body style="font:15px system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 16px">
+<h2>Operator login</h2><p>Get your token with:</p>
+<pre>docker compose exec dashboard python -m sim.token</pre>
+<p>Open the printed link, or paste the token:</p>
+<form method="get" action="/"><input name="token" type="password" size="52" autofocus> <button>Log in</button></form>"""
+
+
 def make_handler(app: App):  # type: ignore[no-untyped-def]
     collector = app.collector
 
     class Handler(JsonHandler):
+        def logged_in(self) -> bool:
+            if self.has_token(app.operator_token):
+                return True
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("mp1")
+            return bool(cookie) and hmac.compare_digest(cookie.value.encode(), app.operator_token.encode())
+
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
             query = parse_qs(url.query)
             try:
+                if url.path == "/api/health":
+                    return self.send_json(200 if collector.ready else 503, {"ready": collector.ready})
                 if url.path in ("/", "/index.html"):
-                    self.send_raw(200, INDEX.read_bytes(), "text/html; charset=utf-8")
-                elif url.path == "/api/health":
-                    self.send_json(200 if collector.ready else 503, {"ready": collector.ready})
-                elif url.path == "/api/state":
+                    given = query.get("token", [""])[0]
+                    if given and hmac.compare_digest(given.encode(), app.operator_token.encode()):
+                        # remember the login and drop the token from the address bar
+                        return self.send_raw(303, b"", "text/plain", {
+                            "Location": "/", "Set-Cookie": f"mp1={given}; HttpOnly; SameSite=Strict; Path=/"})
+                    if self.logged_in():
+                        return self.send_raw(200, INDEX.read_bytes(), "text/html; charset=utf-8")
+                    return self.send_raw(401, LOGIN_PAGE, "text/html; charset=utf-8")
+                if not self.logged_in():
+                    return self.send_json(401, {"error": "login required"})
+                if url.path == "/api/state":
                     snapshot = collector.snapshot(int(query.get("since", ["0"])[0]), query.get("device", [None])[0])
                     snapshot["experiment"] = app.experiment.status
                     self.send_json(200, snapshot)
                 elif url.path == "/api/controller":
-                    self.send_json(*post_json(CONTROLLER_URL + "/state", None))
+                    self.send_json(*app.controller_call("/state"))
                 elif url.path == "/api/op":
                     args = urlencode({k: v[0] for k, v in query.items()})
-                    self.send_json(*post_json(f"{CONTROLLER_URL}/op?{args}", None))
+                    self.send_json(*app.controller_call(f"/op?{args}"))
                 elif url.path == "/api/scaling":
-                    self.send_json(*post_json(CONTROLLER_URL + "/scaling", None, timeout=60))
+                    self.send_json(*app.controller_call("/scaling", None, timeout=60))
                 elif url.path == "/api/attacker":
-                    self.send_json(*post_json(ATTACKER_URL + "/", None))
+                    self.send_json(*app.attacker_call())
                 elif url.path == "/api/rekeys.csv":
                     self.send_raw(200, collector.rekey_csv().encode(), "text/csv",
                                   {"Content-Disposition": "attachment; filename=rekeys.csv"})
@@ -414,6 +488,8 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
             try:
                 body = self.read_json()
                 path = urlparse(self.path).path
+                if path != "/api/demo" and not self.logged_in():
+                    return self.send_json(401, {"error": "login required"})
                 if path == "/api/revoke":
                     self.send_json(*app.revoke(body))
                 elif path == "/api/refresh":
@@ -421,7 +497,7 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                 elif path == "/api/join":
                     self.send_json(*app.join(body))
                 elif path == "/api/attack":
-                    self.send_json(*post_json(ATTACKER_URL + "/", body))
+                    self.send_json(*app.attacker_call(body))
                 elif path == "/api/device":
                     self.send_json(*app.device_command(body))
                 elif path == "/api/netem":
@@ -448,6 +524,7 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
 def main() -> None:
     app = App()
     app.collector.start()
+    print(f"dashboard login: http://localhost:8000/?token={app.operator_token}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", 8000), make_handler(app)).serve_forever()
 
 
