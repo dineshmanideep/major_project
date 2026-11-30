@@ -19,7 +19,6 @@ import json
 import os
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from typing import Any
 
@@ -30,8 +29,9 @@ from pqcrypto.kem import ml_kem_512
 from sim.common import (
     BOOTSTRAP, CONTROL, PROVISION_DIR, ControlGuard, EventEmitter, JsonHandler, apply_netem,
     connect_with_retry, fingerprint, load_event_key, load_private, load_public, load_token, load_topology,
-    new_client, session_aad, session_key,
+    new_client, session_aad, session_key, LimitedServer,
 )
+from sim.limits import ControllerLimits
 from src import pq_auth
 from src.lkh_tree import LkhError, LkhTree
 
@@ -49,6 +49,8 @@ class Controller:
         self.api_token = load_token("control")
         self._build()
         self._scaling: list[dict[str, int]] | None = None
+        self.limits = ControllerLimits()
+        self._last_notice: dict[str, float] = {}
 
         self.client = new_client("controller")
         self.client.on_connect = self._on_connect
@@ -108,6 +110,10 @@ class Controller:
         if len(parts) != 3 or parts[0] != BOOTSTRAP:
             return
         device_id, kind = parts[1], parts[2]
+        if kind not in self.limits.size:
+            return
+        if not self.limits.admit(kind, len(msg.payload)):       # before any parsing or cryptography
+            return self._reject("rate_limited", message=kind, reason="message too large or too many of this type")
         try:
             if kind == "onboarding-hello":
                 self._handle_hello(device_id, msg.payload)
@@ -119,6 +125,19 @@ class Controller:
                 self._handle_resync(device_id, msg.payload)
         except Exception as exc:  # noqa: BLE001 - never crash the network loop
             self.events.emit("controller_error", device=device_id, handler=kind, error=str(exc))
+
+    def _reject(self, event: str, **fields: Any) -> None:
+        """Report refusals, at most once a second per kind, so a flood is not amplified into events."""
+        now = time.monotonic()
+        if now - self._last_notice.get(event, -1.0) >= 1.0:
+            self._last_notice[event] = now
+            self.events.emit(event, dropped_total=sum(self.limits.dropped.values()), **fields)
+
+    def _within_device_limit(self, kind: str, device_id: str) -> bool:
+        if self.limits.admit_device(kind, device_id):
+            return True
+        self._reject("rate_limited", device=device_id, message=kind, reason="this device is sending too often")
+        return False
 
     def _handle_control(self, topic: str, payload: bytes) -> None:
         command = self.guard.accept(topic, payload)
@@ -140,7 +159,7 @@ class Controller:
     def _handle_hello(self, device_id: str, payload: bytes) -> None:
         """Step 1: hand out a fresh, single-use challenge, but only to the device itself."""
         if device_id not in self.device_pub:
-            self.events.emit("onboard_rejected", device=device_id, reason="unknown device")
+            self._reject("onboard_rejected", device=device_id, reason="unknown device")
             return
         try:
             data = json.loads(payload)
@@ -150,7 +169,9 @@ class Controller:
             if not pq_auth.verify(self.device_pub[device_id], "onboard-hello", signed, data["signature"]):
                 raise ValueError("bad signature")
         except (ValueError, KeyError, TypeError) as exc:
-            self.events.emit("onboard_rejected", device=device_id, reason=f"invalid hello: {exc}")
+            self._reject("onboard_rejected", device=device_id, reason=f"invalid hello: {exc}")
+            return
+        if not self._within_device_limit("onboarding-hello", device_id):
             return
         self.hello_seen[device_id] = data["issued"]
         challenge = os.urandom(24).hex()
@@ -166,7 +187,7 @@ class Controller:
 
     def _handle_onboarding(self, device_id: str, payload: bytes) -> None:
         if device_id not in self.device_pub:
-            self.events.emit("onboard_rejected", device=device_id, reason="unknown device")
+            self._reject("onboard_rejected", device=device_id, reason="unknown device")
             return
         try:
             data = json.loads(payload)
@@ -178,13 +199,15 @@ class Controller:
                 raise ValueError("bad signature")
             kem_public = base64.b64decode(kem_b64, validate=True)
         except (ValueError, KeyError, TypeError) as exc:
-            self.events.emit("onboard_rejected", device=device_id, reason=f"invalid request: {exc}")
+            self._reject("onboard_rejected", device=device_id, reason=f"invalid request: {exc}")
             return
         with self.lock:
             # consumed here, so a recorded request can never be accepted again
             expires = self.challenges.get(device_id, {}).pop(challenge, 0)
         if expires < time.time():
-            self.events.emit("onboard_rejected", device=device_id, reason="unknown, used or expired challenge")
+            self._reject("onboard_rejected", device=device_id, reason="unknown, used or expired challenge")
+            return
+        if not self._within_device_limit("onboarding-request", device_id):
             return
 
         ciphertext, shared_secret = ml_kem_512.encaps(kem_public)
@@ -254,10 +277,12 @@ class Controller:
             ct = base64.b64decode(data["ciphertext"], validate=True)
             branch, version = data["branch"], data["key_version"]
             if AESGCM(session).decrypt(nonce, ct, session_aad("ack", device_id, branch, version)) == b"installed":
+                if not self._within_device_limit("branch-key-ack", device_id):
+                    return
                 self.acks.add((device_id, branch, version))
                 self.events.emit("ack_verified", device=device_id, branch=branch, key_version=version)
         except (ValueError, KeyError, InvalidTag, TypeError):
-            self.events.emit("ack_rejected", device=device_id)
+            self._reject("ack_rejected", device=device_id)
 
     def _handle_resync(self, device_id: str, payload: bytes) -> None:
         session = self.sessions.get(device_id)
@@ -274,9 +299,11 @@ class Controller:
             return
         with self.lock:
             if counter <= self.resync_seen.get(device_id, 0):
-                self.events.emit("resync_replay_rejected", device=device_id, branch=branch)
+                self._reject("resync_replay_rejected", device=device_id, branch=branch)
                 return
             self.resync_seen[device_id] = counter
+        if not self._within_device_limit("resync-request", device_id):
+            return
         if branch not in self.trees or branch not in self.membership.get(device_id, []):
             return
         ok = self._send_branch_update(device_id, branch)
@@ -420,6 +447,7 @@ class Controller:
                 },
                 "sessions": sorted(self.sessions),
                 "acks": len(self.acks),
+                "dropped": dict(self.limits.dropped),
             }
 
     def operation(self, branch: str, version: int) -> dict[str, Any]:
@@ -456,7 +484,7 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
                 if url.path == "/health":
                     self.send_json(200 if controller.ready else 503, {"ready": controller.ready})
                 elif not self.has_token(controller.api_token):
-                    self.send_json(401, {"error": "controller API token required"})
+                    self.refuse("Authorization" in self.headers)
                 elif url.path == "/state":
                     self.send_json(200, controller.state())
                 elif url.path == "/op":
@@ -471,7 +499,7 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
 
         def do_POST(self) -> None:  # noqa: N802
             if not self.has_token(controller.api_token):
-                return self.send_json(401, {"error": "controller API token required"})
+                return self.refuse("Authorization" in self.headers)
             try:
                 body = self.read_json()
                 if self.path == "/revoke":
@@ -494,7 +522,7 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
 def main() -> None:
     controller = Controller(load_topology())
     controller.start()
-    ThreadingHTTPServer(("0.0.0.0", 8080), make_handler(controller)).serve_forever()
+    LimitedServer(("0.0.0.0", 8080), make_handler(controller), rate=100, burst=300).serve_forever()
 
 
 if __name__ == "__main__":

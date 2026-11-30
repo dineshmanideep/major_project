@@ -13,14 +13,13 @@ import threading
 import time
 from collections import Counter, deque
 from http.cookies import SimpleCookie
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from sim.common import (
     CONTROL, EVENTS, PROVISION_DIR, JsonHandler, connect_with_retry, derive_event_key, load_private, load_token,
-    load_topology, new_client, open_event, post_json, sign_control,
+    load_topology, new_client, open_event, post_json, sign_control, LimitedServer,
 )
 
 CONTROLLER_URL = "http://controller:8080"
@@ -446,6 +445,9 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
             cookie = SimpleCookie(self.headers.get("Cookie", "")).get("mp1")
             return bool(cookie) and hmac.compare_digest(cookie.value.encode(), app.operator_token.encode())
 
+        def tried_login(self) -> bool:
+            return "Authorization" in self.headers or "mp1=" in self.headers.get("Cookie", "")
+
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
             query = parse_qs(url.query)
@@ -460,9 +462,9 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                             "Location": "/", "Set-Cookie": f"mp1={given}; HttpOnly; SameSite=Strict; Path=/"})
                     if self.logged_in():
                         return self.send_raw(200, INDEX.read_bytes(), "text/html; charset=utf-8")
-                    return self.send_raw(401, LOGIN_PAGE, "text/html; charset=utf-8")
+                    return self.refuse(bool(given) or self.tried_login(), 401, LOGIN_PAGE, "text/html; charset=utf-8")
                 if not self.logged_in():
-                    return self.send_json(401, {"error": "login required"})
+                    return self.refuse(self.tried_login())
                 if url.path == "/api/state":
                     snapshot = collector.snapshot(int(query.get("since", ["0"])[0]), query.get("device", [None])[0])
                     snapshot["experiment"] = app.experiment.status
@@ -489,7 +491,7 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                 body = self.read_json()
                 path = urlparse(self.path).path
                 if path != "/api/demo" and not self.logged_in():
-                    return self.send_json(401, {"error": "login required"})
+                    return self.refuse(self.tried_login())
                 if path == "/api/revoke":
                     self.send_json(*app.revoke(body))
                 elif path == "/api/refresh":
@@ -525,7 +527,7 @@ def main() -> None:
     app = App()
     app.collector.start()
     print(f"dashboard login: http://localhost:8000/?token={app.operator_token}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8000), make_handler(app)).serve_forever()
+    LimitedServer(("0.0.0.0", 8000), make_handler(app), rate=50, burst=300).serve_forever()
 
 
 if __name__ == "__main__":

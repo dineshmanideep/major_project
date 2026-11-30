@@ -12,10 +12,10 @@ import json
 import os
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from typing import Any
 
 from sim.common import (
+    LimitedServer,
     CONTROL, EVENTS, EventEmitter, JsonHandler, connect_with_retry, load_event_key, load_token, new_client,
 )
 from src.message_envelope import serialise_envelope
@@ -106,19 +106,19 @@ def main() -> None:
     class Handler(JsonHandler):
         def do_GET(self) -> None:  # noqa: N802
             if not self.has_token(token):
-                return self.send_json(401, {"error": "token required"})
+                return self.refuse("Authorization" in self.headers)
             self.send_json(200, attacker.state())
 
         def do_POST(self) -> None:  # noqa: N802
             if not self.has_token(token):
-                return self.send_json(401, {"error": "token required"})
+                return self.refuse("Authorization" in self.headers)
             try:
                 body = self.read_json()
                 self.send_json(200, attacker.attack(body["attack"], body.get("topic")))
             except (ValueError, KeyError, TypeError) as exc:
                 self.send_json(400, {"error": str(exc)})
 
-    ThreadingHTTPServer(("0.0.0.0", 8081), Handler).serve_forever()
+    LimitedServer(("0.0.0.0", 8081), Handler).serve_forever()
 
 
 if __name__ == "__main__":

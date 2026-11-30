@@ -9,10 +9,11 @@ import logging
 import os
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ import paho.mqtt.client as mqtt
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from sim.limits import RateLimiter
 from src import pq_auth
 from src.topic_keys import KEY_LENGTH
 
@@ -181,8 +183,59 @@ def apply_netem(command: dict[str, Any]) -> str:
     return f"delay {delay} ms, loss {loss}%"
 
 
+class LimitedServer(ThreadingHTTPServer):
+    """HTTP server with a cap on concurrent connections, requests per client and bad logins."""
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, rate: float = 50, burst: float = 200, max_connections: int = 64) -> None:
+        super().__init__(address, handler)
+        self.requests_limit = RateLimiter(rate, burst)
+        self.failure_limit = RateLimiter(1 / 6, 10)          # 10 wrong credentials, then one per 6 s
+        self.slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request, client_address) -> None:
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)             # full: drop instead of piling up threads
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class JsonHandler(BaseHTTPRequestHandler):
     """Small base class for the JSON HTTP APIs."""
+
+    timeout = 10                                              # a slow or stalled client is disconnected
+    HEALTH_PATHS = ("/health", "/api/health")
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        limit = getattr(self.server, "requests_limit", None)
+        if limit and self.path not in self.HEALTH_PATHS and not limit.allow(self.client_address[0]):
+            self.close_connection = True
+            self.send_json(429, {"error": "too many requests, slow down"})
+            return False
+        return True
+
+    def refuse(self, tried_credentials: bool, code: int = 401, body: bytes | None = None,
+               ctype: str = "application/json") -> None:
+        """Answer an unauthenticated request; repeated wrong credentials get 429.
+
+        Correct credentials are checked first and are never blocked by this.
+        """
+        failures = getattr(self.server, "failure_limit", None)
+        if tried_credentials and failures and not failures.allow(self.client_address[0]):
+            return self.send_json(429, {"error": "too many failed logins, wait before trying again"})
+        self.send_raw(code, body or json.dumps({"error": "valid token required"}).encode(), ctype)
 
     def send_json(self, code: int, body: Any) -> None:
         self.send_raw(code, json.dumps(body).encode(), "application/json")

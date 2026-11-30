@@ -329,6 +329,35 @@ p.multiple([('{topic}', '{{"v":2,"device_id":"oven-01"}}', 1, False)] * 200, hos
     call("/api/device", {"device_id": "oven-01", "cmd": "restart"})
     check("device still onboards after the flood", wait(lambda: in_sync("oven-01", OVEN)) and progresses("oven-01", "published"))
 
+    # ---- rate limits and API limits
+    limited = lambda: sum(call("/api/controller")[1].get("dropped", {}).values())
+    before = limited()
+    inside("attacker", """
+import paho.mqtt.publish as p
+hello = ('_bootstrap/gateway/onboarding-hello', '{"issued":9999999999999,"signature":"AAAA"}', 0, False)
+p.multiple([hello] * 5000 + [('_bootstrap/gateway/resync-request', 'x' * 50000, 0, False)], hostname='mosquitto')
+""")
+    check("controller drops a message flood", wait(lambda: limited() > before + 1000), call("/api/controller")[1]["dropped"])
+    code, out = call("/api/refresh", {"branch": MOTOR})
+    check("key changes still work right after the flood", code == 200
+          and wait(lambda: converged(MOTOR, out["key_version"])), out)
+    guesses = inside("attacker", """
+import urllib.request, urllib.error
+def status(token):
+    try:
+        return urllib.request.urlopen(urllib.request.Request('http://controller:8080/state',
+               headers={'Authorization': 'Bearer ' + token}), timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+codes = [status('guess%d' % i) for i in range(30)]
+print(codes.count(401), codes.count(429))
+""").split()
+    check("repeated wrong tokens are slowed down", len(guesses) == 2 and int(guesses[0]) <= 11 and int(guesses[1]) >= 19, guesses)
+    check("the real operator is not locked out", call("/api/controller")[0] == 200)
+    burst = [call("/api/health")[0] for _ in range(5)] + [call("/api/state")[0] for _ in range(450)]
+    check("request bursts get 429", 429 in burst, sorted(set(burst)))
+    check("service resumes after a short wait", wait(lambda: call("/api/state")[0] == 200, 20))
+
     # ---- reset
     check("reset restores the factory scenario", reset(), state())
     check("reset clears versions and history", all(i["key_version"] == 1 and not i["revoked"] and not i["ops"]

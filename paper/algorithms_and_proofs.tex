@@ -1,0 +1,546 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs,array,enumitem}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{assumption}{Assumption}
+
+% Self-contained algorithm environment (no algorithm packages required).
+\newcounter{algo}
+\newenvironment{algo}[2]{%
+  \par\medskip\noindent\begin{minipage}{\linewidth}%
+  \refstepcounter{algo}\label{#2}%
+  \hrule height 0.8pt\vspace{3pt}\noindent\textbf{Algorithm \thealgo} #1\vspace{3pt}\hrule\vspace{2pt}%
+  \small\begin{enumerate}[label=\arabic*:,leftmargin=2.2em,itemsep=0pt,topsep=2pt]}
+ {\end{enumerate}\vspace{2pt}\hrule\end{minipage}\par\medskip}
+\newcommand{\IF}{\textbf{if} }
+\newcommand{\THEN}{ \textbf{then} }
+\newcommand{\FOR}{\textbf{for} }
+\newcommand{\DO}{ \textbf{do}}
+\newcommand{\RET}{\textbf{return} }
+\newcommand{\ind}{\hspace*{1.5em}}
+
+\newcommand{\C}{\mathsf{C}}
+\newcommand{\Enc}{\mathsf{Seal}}
+\newcommand{\Dec}{\mathsf{Open}}
+\newcommand{\Sig}{\mathsf{Sign}}
+\newcommand{\Ver}{\mathsf{Vrfy}}
+\newcommand{\cenc}[2]{\langle\text{#1},#2\rangle}
+\newcommand{\getsr}{\stackrel{\$}{\leftarrow}}
+\newcommand{\pk}{\mathit{pk}}
+\newcommand{\sk}{\mathit{sk}}
+\newcommand{\ct}{\mathit{ct}}
+\newcommand{\Adv}{\mathsf{Adv}}
+\newcommand{\Anc}{\mathsf{Anc}}
+
+\title{Post-Quantum, Topic-Hierarchical Group Encryption for MQTT:\\Algorithms, Correctness and Security Analysis}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Notation and primitives}
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule Symbol & Meaning\\ \midrule
+$\C$; $d,u,w,s$ & Key controller; devices\\
+$b$; $t$; $\delta$ & Topic branch; topic below $b$; number of segments of $t$ below $b$\\
+$T_b$; $v$ & LKH key tree of branch $b$; its key version\\
+$K_n^{v}$; $K_1^{v}$ & Key of tree node $n$ at version $v$; branch root key\\
+$P_v(u)$ & Nodes on the path from the leaf of $u$ to the root at version $v$\\
+$M_v(n)$ & Members in the subtree of node $n$ at version $v$\\
+$N$, $N_{\max}$, $L$, $h$ & Current members, largest membership so far, leaves, height of $T_b$\\
+$k_d$ & Session key shared by $d$ and $\C$\\
+$(\pk_x,\sk_x)$ & ML-DSA-44 identity key pair of party $x$; $\mathit{cid}=\mathrm{SHA256}(\pk_\C)$\\
+$\mathcal{D}_b$ & Publisher directory: sender $\mapsto$ (topic, verification key)\\
+$x\getsr S$; $\Vert$ & Uniform sampling; concatenation\\ \bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Primitives.}
+ML-KEM-512~\cite{fips203} as $(\mathsf{KeyGen},\mathsf{Encaps},\mathsf{Decaps})$;
+ML-DSA-44~\cite{fips204} as $(\Sig,\Ver)$; AES-256-GCM~\cite{gcm} as
+$\Enc_K(N,A,P)$ and $\Dec_K(N,A,C)$ with a random 96-bit nonce $N$ and associated data $A$;
+HKDF-SHA-256~\cite{rfc5869}; and $F_K(x)=\mathrm{HMAC\mbox{-}SHA256}(K,x)$~\cite{rfc2104}.
+
+\paragraph{Encodings.}
+For a label $\ell$ without zero bytes and a value $x$ built from strings, integers, lists and maps,
+$\cenc{$\ell$}{x}=\texttt{"MP1-PQ-v2"}\Vert 0\Vert\ell\Vert 0\Vert J(x)$, where $J$ is canonical JSON
+(sorted keys, no whitespace, ASCII). With $[y]_m$ the $m$-byte big-endian form of $y$ and
+$\overline{y}=[\,|y|\,]_2\Vert y$:
+\begin{align*}
+A_{\mathsf{wrap}}(b,i,j,v) &= \texttt{"MP1-LKH-REKEY-v1"}\Vert\overline{b}\Vert[i]_4\Vert[j]_4\Vert[v]_8,\\
+A_{\mathsf{msg}}(t,s,v,q) &= \texttt{"MP1-MSG-v1"}\Vert\overline{t}\Vert\overline{s}\Vert[v]_8\Vert[q]_8 .
+\end{align*}
+
+\section{System model, threat model and goals}
+Entities are one controller $\C$, devices (publishers, subscribers or both) and an MQTT broker. Each
+branch $b$ has an independent binary key tree $T_b$ in the logical key hierarchy (LKH) style~\cite{wgl,rfc2627}. Identity keys are generated at provisioning; every
+device receives $\pk_\C$ and $\C$ receives every device public key over a trusted channel.
+
+\paragraph{Adversary.}
+A quantum polynomial-time adversary with classical access to honest parties controls the broker and the
+network: it reads, drops, delays, reorders, modifies and injects messages. It may \emph{corrupt} devices,
+obtaining every secret they ever hold. $\C$ is trusted, keeps its state for the lifetime of the analysis
+(no restart), and all parties have good randomness. Denial of service by blocking traffic is out of reach
+of any end-to-end protocol and is not a security goal. The simulation's management interface and
+instrumentation (which publishes truncated key fingerprints and demonstration plaintexts) are not part of
+the protocol analysed here.
+
+\paragraph{Goals.}
+(G1) authenticated onboarding with secret session keys; (G2) only keys chosen by $\C$ are installed;
+(G3) confidentiality of traffic against non-members, including \emph{forward secrecy} (removed members
+read nothing new) and \emph{backward secrecy} (new members read nothing old), also under collusion;
+(G4) recovery from leaked tree keys; (G5) topic-key isolation; (G6) publisher authentication, even against
+group members; (G7) replay rejection.
+
+\section{Algorithms}
+\subsection{Topic keys}
+\begin{algo}{$\mathsf{TopicKey}(K_1,b,t)$}{alg:topic}
+\item \IF $t$ is not $b$ or a descendant of $b$, or has empty or wildcard segments\THEN \RET $\bot$
+\item $K\gets K_1$; let $x_1,\dots,x_\delta$ be the segments of $t$ below $b$
+\item \FOR $i=1,\dots,\delta$\DO\ $K\gets F_K(\texttt{"MP1-TOPIC-KDF-v1"}\Vert\overline{x_i}\Vert \texttt{0x01})$
+\item \RET $K$ \hfill$\triangleright$ one block of HKDF-Expand per level
+\end{algo}
+
+\subsection{Tree construction}
+\begin{algo}{$\mathsf{BuildTree}(b,U)$, $|U|\ge 2$}{alg:build}
+\item create one leaf per $u\in U$ (sorted), each with $K\getsr\{0,1\}^{256}$
+\item \textbf{while} more than one node remains on the level\DO\ pair adjacent nodes under a new parent with a fresh random key; an unpaired node moves up unchanged
+\item number the nodes breadth-first from the root $=1$; set $v\gets1$
+\end{algo}
+
+\subsection{Onboarding and key delivery}
+\begin{algo}{$\mathsf{Onboard}(d,\C)$}{alg:onb}
+\item $d$ (once per boot): $(\mathit{ek},\mathit{dk})\gets\mathsf{KeyGen}()$
+\item $d\to\C$: $(d,\tau,\sigma_0=\Sig_{\sk_d}\cenc{onboard-hello}{d,\mathit{cid},\tau})$ with $\tau$ strictly increasing
+\item $\C$: \IF $\tau\le\mathit{seen}[d]$ or $\sigma_0$ is invalid or the rate limit refuses\THEN abort
+\item $\C$: $\mathit{seen}[d]\gets\tau$; $c\getsr\{0,1\}^{192}$, valid once for 60\,s (at most 8 pending)
+\item $\C\to d$: $c$ \hfill$\triangleright$ unsigned
+\item $d\to\C$: $(c,\mathit{ek},\sigma_1=\Sig_{\sk_d}\cenc{onboard-request}{d,c,\mathit{ek},\mathit{cid}})$
+\item $\C$: verify $\sigma_1$; remove $c$ from the pending set; abort if $c$ was unknown, used or expired
+\item $\C$: $(\ct,ss)\gets\mathsf{Encaps}(\mathit{ek})$; $k_d\gets\mathrm{HKDF}(ss,\ \mathsf{info}=\cenc{session}{[d,c]})$; reset counters of $d$
+\item $\C\to d$: $(c,\ct,\sigma_2=\Sig_{\sk_\C}\cenc{onboard-response}{d,c,\mathit{ek},\ct})$
+\item $d$: \IF $c$ is not the pending challenge or $\sigma_2$ is invalid\THEN abort
+\item $d$: $k_d\gets\mathrm{HKDF}(\mathsf{Decaps}(\mathit{dk},\ct),\ \mathsf{info}=\cenc{session}{[d,c]})$; reset counters
+\item $\C$: \FOR each branch $b$ of $d$\DO\ $\mathsf{SendPath}(d,b)$
+\end{algo}
+
+\begin{algo}{$\mathsf{SendPath}(d,b)$ at $\C$, and installation at $d$}{alg:send}
+\item $\C$: \IF $d$ has no session or $d\notin M_v(1)$\THEN refuse
+\item $\C$: $\mathit{ctr}_d\gets\mathit{ctr}_d+1$; $B\gets(\{(n,K_n^v): n\in P_v(d)\},\mathcal{D}_b)$
+\item $\C\to d$: $\Enc_{k_d}(N,\ \cenc{session-update}{[d,b,\mathit{ctr}_d]}\Vert[v]_8,\ B)$ with $(b,v,\mathit{ctr}_d)$
+\item $d$: decrypt; reject if it fails or if $\mathit{ctr}_d$ does not exceed the last accepted counter
+\item $d$: \IF $d$ holds no state for $b$ or $v\ge$ held version\THEN install path keys, version $v$ and $\mathcal{D}_b$
+\item $d\to\C$: $\Enc_{k_d}(N',\ \cenc{session-ack}{[d,b,v]},\ \texttt{"installed"})$
+\end{algo}
+
+\subsection{Membership changes}
+In the following, $\mathsf{Wrap}(i\leftarrow j;K,K',v)$ denotes the entry
+$(i,j,v,N,\Enc_{K}(N,A_{\mathsf{wrap}}(b,i,j,v),K'))$: new key $K'$ of node $i$ under key $K$ of node $j$.
+
+\begin{algo}{$\mathsf{Revoke}(b,w)$ at $\C$}{alg:revoke}
+\item \IF $w\notin M_v(1)$ or $N\le 2$\THEN abort
+\item $v\gets v+1$; let $n_1,\dots,n_k$ be the ancestors of $w$'s leaf, bottom-up ($n_k=1$)
+\item draw fresh keys $K'_{n_i}$ for all $i$; $E\gets[\,]$
+\item \FOR $i=1,\dots,k$\DO
+\item \ind let $c$ be the child of $n_i$ towards $w$ and $s$ the other child
+\item \ind \IF $s$ has members\THEN append $\mathsf{Wrap}(n_i\leftarrow s;K_s,K'_{n_i},v)$
+\item \ind \IF $c$ has members other than $w$\THEN append $\mathsf{Wrap}(n_i\leftarrow c;K'_c,K'_{n_i},v)$
+\item install the new keys; remove $w$; mark its leaf empty
+\item broadcast $\mathsf{Signed}(b,v,E,\ \text{removed}=\{w\})$
+\end{algo}
+
+\begin{algo}{$\mathsf{Join}(b,u)$ at $\C$}{alg:join}
+\item \IF $u\in M_v(1)$\THEN abort
+\item \IF an empty leaf exists\THEN $\ell\gets$ the one of least (depth, id); $x\gets\bot$
+\item \textbf{else} take the leaf $p$ of least (depth, id), occupied by $x$; give $p$ two new children: $m$ (for $x$) and $\ell$ (for $u$), with a fresh key for $m$
+\item draw a fresh key for $\ell$; $v\gets v+1$; $E\gets[\,]$
+\item \FOR each ancestor $n$ of $\ell$, bottom-up\DO
+\item \ind $K'_n\getsr\{0,1\}^{256}$
+\item \ind \IF $n$ has a member other than $x$ (before adding $u$)\THEN append $\mathsf{Wrap}(n\leftarrow n;K_n,K'_n,v)$
+\item \ind $K_n\gets K'_n$
+\item add $u$ at $\ell$
+\item \FOR $y\in\{x,u\}\setminus\{\bot\}$\DO\ $\mathsf{SendPath}(y,b)$ \hfill$\triangleright$ $u$: after onboarding
+\item broadcast $\mathsf{Signed}(b,v,E,\ \text{added}=\{u\text{'s publisher entry, if any}\})$
+\end{algo}
+
+\begin{algo}{$\mathsf{Refresh}(b)$ at $\C$}{alg:refresh}
+\item draw a fresh key for \emph{every} node of $T_b$; $v\gets v+1$
+\item \FOR each $u\in M_v(1)$\DO\ $\mathsf{SendPath}(u,b)$ \hfill$\triangleright$ nothing is wrapped under old tree keys
+\end{algo}
+
+Here $\mathsf{Signed}(b,v,E,\Delta)$ is the content $m=(b,v,E,\Delta)$ together with
+$\Sig_{\sk_\C}\cenc{rekey}{m}$.
+
+\begin{algo}{$\mathsf{ProcessRekey}(d,b,(m,\sigma))$}{alg:process}
+\item \IF $\Ver_{\pk_\C}(\cenc{rekey}{m},\sigma)=0$, or $m$ is malformed, names another branch, or has an entry whose version differs from $v'=m.v$\THEN reject
+\item \IF $v'<v_d$\THEN ignore
+\item apply the directory changes $\Delta$ to $\mathcal{D}_b$
+\item \IF $v'=v_d$\THEN stop \hfill$\triangleright$ keys already installed
+\item \IF $v'\ne v_d+1$\THEN $\mathsf{Resync}(d,b)$ and stop
+\item $H\gets$ copy of held path keys; $U\gets\emptyset$
+\item \textbf{repeat} \FOR each $(i,j,v',N,C)\in E$ with $i\notin U$ and $j\in H$\DO
+\item \ind \IF $P\gets\Dec_{H[j]}(N,A_{\mathsf{wrap}}(b,i,j,v'),C)\ne\bot$\THEN $H[i]\gets P$; $U\gets U\cup\{i\}$
+\item \textbf{until} a full pass adds nothing
+\item \IF $1\notin U$\THEN $\mathsf{Resync}(d,b)$ \textbf{else} install $H$ and $v_d\gets v'$
+\end{algo}
+
+\begin{algo}{$\mathsf{Resync}(d,b)$}{alg:resync}
+\item $d$ (at most once per 5\,s and branch): $r\gets r+1$; send $\Enc_{k_d}(N,\cenc{session-resync}{[d,b,r]},\texttt{"resync"})$
+\item $\C$: verify; reject if $r$ does not exceed the last seen counter or the rate limit refuses
+\item $\C$: \IF $b$ is a branch of $d$\THEN $\mathsf{SendPath}(d,b)$ \hfill$\triangleright$ refused for removed members
+\end{algo}
+
+\subsection{Telemetry}
+\begin{algo}{$\mathsf{Publish}(s,b,t,M)$}{alg:pub}
+\item $q\gets q+1$; $K_t\gets\mathsf{TopicKey}(K_1^{v},b,t)$; $N\getsr\{0,1\}^{96}$
+\item $(C,\mathit{tag})\gets\Enc_{K_t}(N,A_{\mathsf{msg}}(t,s,v,q),M)$
+\item $e\gets(1,v,q,s,N,C,\mathit{tag})$; publish $(e,\ \Sig_{\sk_s}\cenc{telemetry}{t,e})$ on $t$
+\end{algo}
+
+\begin{algo}{$\mathsf{Receive}(d,t,(e,\sigma))$}{alg:recv}
+\item \IF $e.v>v_d$\THEN reject and $\mathsf{Resync}$; \IF $e.v<v_d$\THEN reject
+\item \IF $e.s\notin\mathcal{D}_b$ or $\mathcal{D}_b[e.s].\mathit{topic}\ne t$\THEN reject
+\item \IF $\Ver_{\mathcal{D}_b[e.s].\pk}(\cenc{telemetry}{t,e},\sigma)=0$\THEN reject
+\item $M\gets\Dec_{\mathsf{TopicKey}(K_1^{v_d},b,t)}(e.N,A_{\mathsf{msg}}(t,e.s,e.v,e.q),e.C\Vert e.\mathit{tag})$; reject if $\bot$
+\item \IF $e.q\le\mathit{last}[t,e.s,e.v]$\THEN reject \textbf{else} $\mathit{last}[t,e.s,e.v]\gets e.q$; \RET $M$
+\end{algo}
+
+\subsection{Admission control at the controller}
+\begin{algo}{$\mathsf{Admit}(\mathit{type},\mathit{msg})$}{alg:admit}
+\item drop \IF $|\mathit{msg}|$ exceeds the size cap of its type
+\item drop \IF the shared token bucket of the type is empty \hfill$\triangleright$ before parsing and cryptography
+\item authenticate the sender $d$ (signature or session-key decryption); apply freshness checks
+\item drop \IF the bucket of $(d,\mathit{type})$ is empty; otherwise process
+\end{algo}
+A bucket with rate $r$ and burst $B$ starts with $B$ tokens, gains $r$ per second up to $B$, and admits a
+message only by removing one token.
+
+\section{Correctness}
+\begin{lemma}[Tree shape]\label{lem:height}
+$T_b$ is a full binary tree with $2L-1$ nodes, $L\le N_{\max}$, and height
+$h\le\lceil\log_2 L\rceil\le\lceil\log_2 N_{\max}\rceil$.
+\end{lemma}
+\begin{proof}
+$\mathsf{BuildTree}$ creates $|U|$ leaves, every parent has two children, and each level has
+$\lceil m/2\rceil$ nodes after one with $m$, so $h\le\lceil\log_2 L\rceil$ with $L=|U|$.
+$\mathsf{Revoke}$ and $\mathsf{Refresh}$ do not change the shape. $\mathsf{Join}$ changes it only when
+there is no empty leaf, that is $L=N$; it then replaces one leaf by an internal node with two leaves, so
+the tree stays full, $L$ becomes $N+1\le N_{\max}$, and the node count remains $2L-1$. Let $H$ be the old
+height and split a leaf of minimum depth $d_{\min}$. If $d_{\min}<H$, the height stays
+$H\le\lceil\log_2 L\rceil\le\lceil\log_2(L+1)\rceil$. If $d_{\min}=H$, all leaves have depth $H$, so the
+full tree is perfect with $L=2^{H}$; the new height is $H+1=\lceil\log_2(2^{H}+1)\rceil$ for $H\ge1$.
+\end{proof}
+\noindent The bound is in $N_{\max}$: the tree does not shrink after removals.
+
+\begin{theorem}[Correctness of revocation]\label{thm:revc}
+Let $d\ne w$ hold exactly $\{K_n^{v}:n\in P_v(d)\}$. After $\mathsf{Revoke}(b,w)$, $\mathsf{ProcessRekey}$
+on the genuine broadcast leaves $d$ with exactly $\{K_n^{v+1}:n\in P_{v+1}(d)\}$. The broadcast has at most
+$2k-1\le 2h-1$ entries, where $k$ is the depth of $w$'s leaf, and $d$ performs at most $h$ successful
+decryptions.
+\end{theorem}
+\begin{proof}
+The shape is unchanged, so $P_{v+1}(d)=P_v(d)$. Let $a=n_\alpha$ be the lowest common ancestor of $d$ and
+$w$. Nodes of $P(d)$ below $a$ are not ancestors of $w$: their keys are unchanged and no entry targets
+them. We show by induction on $i\ge\alpha$ that $d$ obtains $K'_{n_i}$. For $i=\alpha$, $d$ lies in the
+subtree of the sibling $s$, so $s$ has members and $\mathsf{Wrap}(a\leftarrow s;K_s,K'_a)$ is present;
+$K_s$ is unchanged and held by $d$, so decryption succeeds. For $i>\alpha$, $d$ lies under the child
+$c=n_{i-1}$ on $w$'s side, so $c$ has a member other than $w$ and
+$\mathsf{Wrap}(n_i\leftarrow c;K'_c,K'_{n_i})$ is present; by induction $d$ holds $K'_c$. (An attempt with
+the old key of $c$, if made first, fails except with negligible probability, and the entry is retried on the
+next pass.) No entry targeting a node outside $P(d)$ can be opened, since it is wrapped under a node key
+that $d$ does not hold. Each successful pass enlarges $U$, so the loop terminates, with $1\in U$. Finally,
+each $n_i$ contributes at most two entries and $n_1$ at most one, because its child towards $w$ is $w$'s
+leaf. Entries are listed bottom-up, so one pass suffices for a genuine broadcast.
+\end{proof}
+
+\begin{theorem}[Correctness of join]\label{thm:joinc}
+Let $d$ hold exactly its path keys at version $v$, with $d\notin\{x,u\}$. After processing the broadcast of
+$\mathsf{Join}(b,u)$, $d$ holds exactly its path keys at $v+1$. The broadcast has at most $h'\le h$ entries,
+where $h'$ is the depth of $\ell$ and $h$ the new height, and at most two private messages are sent.
+\end{theorem}
+\begin{proof}
+$d$ was not moved, so its path is unchanged. Only ancestors of $\ell$ receive new keys. For each such
+$n\in P(d)$, $d$ is a member under $n$ other than $x$, so $\mathsf{Wrap}(n\leftarrow n;K_n,K'_n)$ is present
+and $d$ holds $K_n$. The root is an ancestor of $\ell$ and lies on $P(d)$, hence $1\in U$. Other keys on
+$P(d)$ are unchanged. The counts follow from the loop (one entry per ancestor) and from the set $\{x,u\}$.
+\end{proof}
+
+\begin{proposition}[Convergence]\label{prop:conv}
+A member with a valid session that learns it is behind (a version gap, a failed rekey, or a message with a
+higher version) obtains the current path keys, provided its resync request and the reply are eventually
+delivered. The joining and the moved member obtain theirs by $\mathsf{SendPath}$, whatever the delivery
+order of broadcast and private message.
+\end{proposition}
+\begin{proof}
+$\mathsf{Resync}$ carries a fresh counter and is answered by $\mathsf{SendPath}$ with the current keys. A
+private update is installed when its version is at least the held one, so it overrides whatever the
+broadcast produced at the same version; a broadcast arriving afterwards with that version changes no keys.
+After $\mathsf{Refresh}$, correctness is that of $\mathsf{SendPath}$.
+\end{proof}
+\noindent A member that receives neither a later broadcast nor a later message cannot know it is behind.
+
+\section{Security analysis}
+\subsection{Assumptions}
+\begin{assumption} ML-DSA-44 is existentially unforgeable under chosen-message attack (EUF-CMA); advantage $\varepsilon_{\mathsf{sig}}$. \end{assumption}
+\begin{assumption} ML-KEM-512 is IND-CCA secure; advantage $\varepsilon_{\mathsf{kem}}$. \end{assumption}
+\begin{assumption} HKDF-SHA-256 applied to a uniform secret gives pseudorandom output; advantage $\varepsilon_{\mathsf{kdf}}$. \end{assumption}
+\begin{assumption}[Joint AEAD/PRF security]\label{as:joint}
+For uniform $K$, an adversary with oracles for $\Enc_K$ (random nonces), $\Dec_K$ and $F_K$ cannot
+distinguish them from an oracle that encrypts zeros of the same length, one that rejects every ciphertext it
+did not produce, and a random function; advantage $\varepsilon_{\mathsf{J}}$ (it includes the nonce-collision
+term, about $q^2/2^{97}$ for $q$ encryptions under one key).
+\end{assumption}
+\noindent Assumption~\ref{as:joint} is needed because a root key (and an inner topic key) is used both as an
+AES-GCM key and as an HMAC key. It is stronger than the separate standard assumptions; deriving a distinct
+wrapping key would remove the need for it.
+
+\begin{lemma}[Domain separation]\label{lem:enc}
+$(\ell,x)\mapsto\cenc{$\ell$}{x}$, $A_{\mathsf{wrap}}$ and $A_{\mathsf{msg}}$ are injective. Hence a
+signature or ciphertext made for one purpose or context does not verify for another.
+\end{lemma}
+\begin{proof}
+$\ell$ contains no zero byte, so it is delimited, and canonical JSON determines $x$. In both associated-data
+formats the domain string is fixed and every other field has a fixed length or a length prefix.
+\end{proof}
+
+\subsection{Onboarding and key authenticity}
+\begin{theorem}[Authenticated onboarding]\label{thm:onb}
+For honest $d$ and $\C$, except with probability at most
+$\varepsilon_{\mathsf{onb}}\le q_c^2/2^{193}+(n_d+1)\varepsilon_{\mathsf{sig}}+q_s(\varepsilon_{\mathsf{kem}}+\varepsilon_{\mathsf{kdf}})$
+(for $q_c$ challenges, $n_d$ devices and $q_s$ encapsulations):
+\textup{(a)} $\C$ accepts only requests that $d$ created for this controller, at most one per challenge;
+\textup{(b)} if $d$ accepts $k_d$ for challenge $c$, then $\C$ computed the same $k_d$ for $(d,c)$;
+\textup{(c)} $k_d$ is indistinguishable from random.
+\end{theorem}
+\begin{proof}
+By a sequence of games. $G_1$ aborts if two challenges collide. $G_2$ aborts if $\C$ accepts a signature
+under $\pk_d$ on a string $d$ never signed; a difference yields a forger. By Lemma~\ref{lem:enc} an accepted
+request was therefore created by $d$ with this $c$, $\mathit{ek}$ and $\mathit{cid}$; $c$ is removed on first
+acceptance, giving (a). $G_3$ aborts on the analogous forgery under $\pk_\C$; then the $(\ct,c,\mathit{ek})$
+accepted by $d$ was signed by $\C$, which signs one response per challenge, and correctness of ML-KEM gives
+(b) up to its negligible decapsulation failure probability (absorbed in $\varepsilon_{\mathsf{kem}}$).
+$G_4$ replaces, one at a time, each shared secret encapsulated to an honest $\mathit{ek}$ by a random string;
+the reduction needs decapsulation only for ciphertexts that $\C$ produced, which it generated itself or
+obtains from the IND-CCA oracle. $G_5$ replaces each HKDF output by a random key, giving (c).
+\end{proof}
+
+\begin{theorem}[Key authenticity]\label{thm:keyauth}
+An honest member installs for $(b,v)$ only the keys and directory changes that $\C$ produced for $(b,v)$,
+except with probability $\varepsilon_{\mathsf{auth}}=\varepsilon_{\mathsf{onb}}+\varepsilon_{\mathsf{sig}}+n_d\,\varepsilon_{\mathsf{J}}$.
+In particular no group member, current or removed, can make another member accept a key of its choice.
+\end{theorem}
+\begin{proof}
+Induction on installations. \emph{Private update:} by Theorem~\ref{thm:onb} only $\C$ and $d$ know $k_d$,
+and $d$ never encrypts under the \texttt{session-update} label; ciphertext integrity and Lemma~\ref{lem:enc}
+imply $\C$ created it for this $(d,b,\mathit{ctr},v)$, and the counter excludes replay. \emph{Broadcast:}
+a valid signature on $\cenc{rekey}{m}$ was made by $\C$, which signs exactly one such message per $(b,v)$
+since versions only increase. The entries are therefore genuine, the keys used to open them are genuine by
+induction, and decryption returns the keys $\C$ wrapped. Membership of the signer in the group is irrelevant:
+group keys do not allow signing for $\C$.
+\end{proof}
+
+\subsection{Confidentiality}
+\begin{definition}[Selective group confidentiality]\label{def:conf}
+The adversary first fixes the sequence of membership operations, the set $Q$ of corrupted devices, a branch
+$b$, a version $v^{*}$ and a topic $t$, such that no device in $Q$ is a member of $b$ at $v^{*}$. It then runs
+the protocol, controlling the network, and finally submits equal-length $M_0,M_1$ to be published on $t$ under
+version $v^{*}$ by an honest publisher. It wins by guessing which was encrypted.
+\end{definition}
+
+For the schedule above, define the \emph{wrap graph}: a directed edge $\kappa\to\kappa'$ whenever some message
+encrypts $\kappa'$ under $\kappa$. Its vertices are session keys and node keys. Let $\Anc$ be the set of keys
+from which $K_1^{v^*}$ is reachable, together with $K_1^{v^*}$ itself. For a node key $\kappa$ let
+$H(\kappa)$ be the devices that are ever given $\kappa$ by the protocol, and $M(\kappa)$ the membership of its
+node's subtree while $\kappa$ is current and that subtree is not empty.
+
+\begin{lemma}[Key holders]\label{lem:holders}
+Every membership change of a subtree that still has, or gains, a member replaces that node's key. Hence for
+every node key that is used while its subtree has members, $M(\kappa)$ is well defined (constant) and
+$H(\kappa)\subseteq M(\kappa)$.
+\end{lemma}
+\begin{proof}
+$\mathsf{Revoke}$ removes $w$ only from the subtrees of its leaf and ancestors; all ancestors get new keys,
+and the leaf's key is not used while the leaf is empty. $\mathsf{Join}$ adds $u$ only to the subtrees of
+$\ell$ and its ancestors, all of which get fresh keys. Moving $x$ from $p$ to $m$ leaves $x$ in the subtree of
+$p$ (whose key is replaced as an ancestor of $\ell$), and $m$ has a fresh key. $\mathsf{Refresh}$ replaces all
+keys. A key is delivered only to devices in its node's subtree at that time.
+\end{proof}
+
+\begin{lemma}[No corrupted ancestor]\label{lem:anc}
+The wrap graph is acyclic, no device in $Q$ holds any node key in $\Anc$, and every session key in $\Anc$
+belongs to a device outside $Q$.
+\end{lemma}
+\begin{proof}
+Every edge goes from a session key, from a key that existed before the operation, or from a new key of a child
+to a new key of its parent, so there is no cycle. For an edge $\kappa\to\kappa'$ between node keys we show
+$M(\kappa)\subseteq M(\kappa')$. Sibling entry in $\mathsf{Revoke}$: the subtree of $s$ does not contain $w$,
+so its members remain under the parent. Child entry: the members under $c$ after the removal are among those
+under the parent. Entry in $\mathsf{Join}$: the members under $n$ before the join are among those after it.
+By transitivity along a path ending in $K_1^{v^*}$, and by Lemma~\ref{lem:holders},
+$H(\kappa)\subseteq M(\kappa)\subseteq M(K_1^{v^*})=M_{v^*}(1)$, and this set is disjoint from $Q$. A session
+key $k_d$ has an edge to $\kappa'$ only if $d\in M(\kappa')$, so likewise $d\in M_{v^*}(1)$ and $d\notin Q$.
+\end{proof}
+
+\begin{theorem}[Group confidentiality]\label{thm:conf}
+For every adversary of Definition~\ref{def:conf},
+$\Adv^{\mathsf{conf}}\le 2\big(\varepsilon_{\mathsf{onb}}+\varepsilon_{\mathsf{auth}}+(|\Anc_{+}|+\delta+1)\,\varepsilon_{\mathsf{J}}\big)$,
+where $\Anc_{+}$ is $\Anc$ including session keys.
+\end{theorem}
+\begin{proof}
+First replace the session keys of honest devices by independent random keys (Theorem~\ref{thm:onb}) and
+exclude the events of Theorem~\ref{thm:keyauth}. Order $\Anc_{+}$ topologically, which is possible by
+Lemma~\ref{lem:anc}, and process the keys $\kappa_1,\dots,\kappa_m=K_1^{v^*}$ in this order. When $\kappa_i$
+is processed, every ciphertext carrying it is under an earlier key of $\Anc_{+}$ and has already been replaced
+by an encryption of zeros; by Lemma~\ref{lem:anc} no corrupted device holds it. So $\kappa_i$ is a uniform
+key used only inside the oracles of Assumption~\ref{as:joint}, and we replace every encryption under it by an
+encryption of zeros (and, for the root, $F_{\kappa_i}$ by a random function). The reduction chooses all other
+keys itself, gives honest devices their intended state directly, and answers decryptions with the oracle. Each
+step costs $\varepsilon_{\mathsf{J}}$. Now $K_1^{v^*}$ appears nowhere, so the first topic-level key is uniform;
+repeating the step along the $\delta$ levels makes $K_t$ uniform and independent of the view. One last
+application shows that the challenge ciphertext hides $M_b$. The factor 2 accounts for performing the chain on
+both challenge messages.
+\end{proof}
+
+\begin{corollary}[Forward and backward secrecy, collusion]
+A removed member reads nothing published under later versions in which it is not a member; a newcomer reads
+nothing published under versions before its admission; any coalition of such devices, none of them a member at
+$v^*$, learns nothing about traffic of $v^*$.
+\end{corollary}
+\begin{proof} Each case satisfies the condition on $Q$ in Definition~\ref{def:conf}; apply Theorem~\ref{thm:conf}. \end{proof}
+\noindent \emph{Scope.} Forward secrecy concerns messages that publishers encrypt \emph{after installing} the
+new version. A publisher that has not yet received the rekey (for instance because the broker withholds it)
+still uses the old key, which the removed member can read. A device that remains a member and is corrupted
+reads everything its group reads.
+
+\begin{corollary}[Healing by refresh]\label{cor:heal}
+Suppose all tree keys of versions $\le v$ leak, but no session key of a current member. Then the guarantee of
+Theorem~\ref{thm:conf} holds again for every version at or after a $\mathsf{Refresh}$ performed after $v$.
+\end{corollary}
+\begin{proof}
+A refresh makes every node key fresh and sends it only under session keys. Later operations wrap only under
+keys current at their time. Hence no leaked key lies in $\Anc$ for a later version.
+\end{proof}
+\noindent A join does \emph{not} heal: it sends the new key of a node under that node's old key, so a leaked
+$K_1^{v}$ reveals $K_1^{v+1}$ after a join.
+
+\begin{theorem}[Topic isolation]\label{thm:topic}
+Let $t_1,t_2$ be topics of $b$, neither a prefix of the other. Given only the key of $t_1$ and keys derived
+from it, an adversary cannot distinguish the key of $t_2$ from random or obtain the key of an ancestor, except
+with advantage $O(\delta\,\varepsilon_{\mathsf{J}})$.
+\end{theorem}
+\begin{proof}
+Let $a$ be the longest common prefix, and $x_1\ne x_2$ the next segments towards $t_1,t_2$. By
+Assumption~\ref{as:joint} the keys on the path from $b$ down to $a$ can be replaced successively by random
+functions. The two children of $a$ are the values of a random function on the distinct inputs encoding $x_1$
+and $x_2$, hence independent; continuing down to $t_2$ keeps its key independent of the key of $t_1$.
+\end{proof}
+\noindent In the present deployment every member holds the root key; isolation applies to parties given only a
+sub-topic key.
+
+\subsection{Authentication and replay}
+\begin{theorem}[Publisher authentication]\label{thm:sender}
+If an honest receiver accepts $(t,e)$ with $e.s=s$ for an honest $s$, then $s$ published exactly $(t,e)$,
+except with probability $\varepsilon_{\mathsf{sig}}+\varepsilon_{\mathsf{auth}}$. This holds even if the
+adversary controls the broker and knows all group keys. Moreover, once the receiver has installed a version at
+which $w$ is removed, it accepts nothing from $w$.
+\end{theorem}
+\begin{proof}
+By Theorem~\ref{thm:keyauth}, $\mathcal{D}_b[s]$ holds the genuine key $\pk_s$ and topic of $s$. Acceptance
+requires a signature under $\pk_s$ on $\cenc{telemetry}{t,e}$; if $s$ never signed it, this is a forgery, and
+by Lemma~\ref{lem:enc} no signature of another type can be reused. The removal of $w$ deletes
+$\mathcal{D}_b[w]$, older versions are rejected, and $w$ cannot sign as another publisher.
+\end{proof}
+
+\begin{proposition}[Replay rejection]\label{prop:replay}
+Between two restarts, a receiver accepts each tuple $(t,s,v,q)$ at most once. Private updates and resync
+requests are accepted at most once per session.
+\end{proposition}
+\begin{proof}
+Each acceptance requires a number strictly greater than the stored one and then stores it; the stored value
+never decreases. Changing $q$, $v$, $s$ or $t$ breaks the signature (Theorem~\ref{thm:sender}). Counters are
+bound into the associated data of session messages.
+\end{proof}
+\noindent The state is in memory: after a restart one captured message may be accepted again.
+
+\subsection{Availability}
+\begin{proposition}[Bounded work and isolation of buckets]\label{prop:dos}
+\textup{(a)} In any interval of length $T$ at most $B+rT$ messages of a type pass its shared bucket, which
+bounds the cryptographic work caused by floods. \textup{(b)} Forged messages never consume the bucket of a
+device $d$, and each genuine hello, onboarding request or resync request of $d$ consumes at most one of its
+tokens, even if replayed.
+\end{proposition}
+\begin{proof}
+(a) At most $B$ tokens are present at the start, at most $rT$ are added, and each admission removes one.
+(b) The device bucket is charged only after authentication, which a forger passes with negligible probability.
+A hello is charged only if its number is new, and the number is stored on admission; a request consumes its
+single-use challenge before the charge; a resync stores its counter before the charge.
+\end{proof}
+\noindent Not covered: acknowledgements have no replay check, so replayed genuine acknowledgements can consume
+that device's acknowledgement bucket (they affect only bookkeeping, not membership or keys); and a sustained
+flood can exhaust the shared bucket of a type, delaying that type for all devices.
+
+\section{Complexity}
+$P$ is the number of publishers on the branch, $h\le\lceil\log_2 N_{\max}\rceil$.
+\begin{center}\small
+\begin{tabular}{@{}lp{3.9cm}p{3.6cm}p{3.3cm}@{}}
+\toprule Operation & Controller & Messages & Each other member\\ \midrule
+Revoke & $\le 2h-1$ AEAD, 1 sign & 1 broadcast, $\le 2h-1$ entries & 1 verify, $\le h$ AEAD\\
+Join & $\le h+2$ AEAD, 1 sign & 1 broadcast ($\le h$ entries), $\le 2$ private & 1 verify, $\le h$ AEAD\\
+Refresh & $N$ AEAD & $N$ private, each $O(h+P)$ & 1 AEAD\\
+One-per-member baseline & $O(N)$ AEAD & $O(N)$ & 1 AEAD\\
+Onboarding & 2 verify, 1 Encaps, 1 sign & 4, then one private per branch & device: 2 sign, 1 verify, 1 Decaps\\
+Publish / receive & -- & $+2420$ bytes of signature & 1 sign / 1 verify, $\delta$ HMAC, 1 AEAD\\
+\bottomrule
+\end{tabular}
+\end{center}
+Storage: $\C$ keeps $2L-1$ node keys per branch; a member keeps at most $h+1$ node keys and $P$ public keys.
+Sizes in bytes: ML-KEM-512 public key 800 and ciphertext 768; ML-DSA-44 public key 1312 and signature 2420;
+wrapped key 48 plus a 12-byte nonce (before Base64 and JSON). Private updates carry the publisher directory,
+so their size grows with $P$.
+
+\section{Automated verification}
+ProVerif 2.05~\cite{proverif}: 21 models, 50 queries and 20 control tests, all with the expected result.
+Scyther 1.3.0~\cite{scyther}: 15 models, 120 claims and 9 control tests, all as expected. These are symbolic
+analyses with perfect cryptography and bounded models (for example, fixed four-leaf trees and one operation
+per model). Counters and time windows are not proved there; Scyther reports a replay of the signed hello
+because it cannot express the increasing counter. They complement, and do not mechanise, the proofs above.
+
+\section{Limitations}
+\begin{itemize}[itemsep=1pt]
+\item The confidentiality theorem is \emph{selective}. Adaptive security of tree-based group key schemes needs
+further techniques and incurs larger losses~\cite{panjwani}.
+\item The proofs are pen-and-paper reductions relying on Assumption~\ref{as:joint}.
+\item $\C$ is trusted and a single point of failure; restarts are outside the model.
+\item No forward secrecy against corruption of a device that was a member: its keys, including those derived
+from its per-boot KEM key, expose the traffic of its membership period.
+\item Metadata (topics, sizes, timing, membership changes) is visible to the broker.
+\item The onboarding challenge is unsigned, so an on-path attacker can delay onboarding.
+\item The tree height depends on the largest membership reached.
+\end{itemize}
+
+\begin{thebibliography}{99}\small
+\bibitem{fips203} NIST, \emph{Module-Lattice-Based Key-Encapsulation Mechanism Standard}, FIPS 203, 2024.
+\bibitem{fips204} NIST, \emph{Module-Lattice-Based Digital Signature Standard}, FIPS 204, 2024.
+\bibitem{gcm} M. Dworkin, \emph{Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC}, NIST SP 800-38D, 2007.
+\bibitem{rfc5869} H. Krawczyk and P. Eronen, \emph{HMAC-based Extract-and-Expand Key Derivation Function (HKDF)}, RFC 5869, 2010.
+\bibitem{rfc2104} H. Krawczyk, M. Bellare and R. Canetti, \emph{HMAC: Keyed-Hashing for Message Authentication}, RFC 2104, 1997.
+\bibitem{wgl} C. K. Wong, M. Gouda and S. S. Lam, ``Secure group communications using key graphs,'' \emph{IEEE/ACM Trans. Netw.}, 8(1):16--30, 2000.
+\bibitem{rfc2627} D. Wallner, E. Harder and R. Agee, \emph{Key Management for Multicast: Issues and Architectures}, RFC 2627, 1999.
+\bibitem{panjwani} S. Panjwani, ``Tackling adaptive corruptions in multicast encryption protocols,'' in \emph{TCC 2007}, LNCS 4392, pp. 21--40.
+\bibitem{proverif} B. Blanchet, ``Modeling and verifying security protocols with the applied pi calculus and ProVerif,'' \emph{Found. Trends Priv. Secur.}, 1(1--2):1--135, 2016.
+\bibitem{scyther} C. Cremers, ``The Scyther tool: verification, falsification, and analysis of security protocols,'' in \emph{CAV 2008}, LNCS 5123, pp. 414--418.
+\end{thebibliography}
+\end{document}

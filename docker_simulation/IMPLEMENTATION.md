@@ -117,6 +117,8 @@ device benchmarks.
 | Fake or replayed simulation commands | signed with the operator's ML-DSA key; target, time window (5 min) and increasing number checked |
 | Fake or replayed dashboard events | HMAC with a per-component key; duplicates dropped; counted on the page |
 | Flooding onboarding to block a device | the hello is signed and strictly increasing, so only the device can request challenges |
+| Floods and oversized messages | per-type size and rate caps before any cryptography, per-device caps after authentication (`sim/limits.py`) |
+| API abuse and token guessing | request, connection and failed-login limits, 10 s socket timeout |
 | Replacing a provisioned identity | refused by the controller |
 | A device's messages relayed to a controller it did not mean | signed hello and request name the controller (hash of its public key); found with Scyther |
 | Container escape helpers | all capabilities dropped (NET_ADMIN only where delay/loss is used), no-new-privileges |
@@ -128,8 +130,8 @@ Verified by `test_security.py` (6 management tests) and by `e2e_test.py` from in
 - The controller is a single point of failure; state is in memory and a restart loses trees and sessions.
 - Keys are plain files (no HSM, no encryption at rest). Tokens travel over unencrypted HTTP inside the
   simulation network; anyone able to capture that traffic learns them.
-- The broker is anonymous: flooding it, or flooding the controller with messages it must verify, can still
-  deny service.
+- The broker is anonymous and not rate-limited. The controller caps the work a flood can cause, but a
+  sustained flood of one message type can still delay that type for everyone.
 - `/api/demo` (plaintext sample for the page) is unauthenticated, so a sample on that tab can be faked.
 - A device restarted as a new process forgets which command numbers it saw; a captured command can be
   replayed to it within the 5-minute window. The same applies to hellos after a controller restart.

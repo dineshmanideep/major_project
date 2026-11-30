@@ -1,6 +1,6 @@
 # Controller and Broker Limitations — Existing Gaps and Proposed Solutions
 
-Status on 30 November 2026. **Nothing in this document is implemented yet.** Pick items by their ID.
+Status on 30 November 2026. **Implemented: C1 and C4.** Everything else is not started. Pick items by their ID.
 
 Effort: **S** small, **M** medium, **L** large.
 
@@ -20,10 +20,10 @@ Effort: **S** small, **M** medium, **L** large.
 
 | ID | Current limitation | Solution | Effort | What still remains | Status |
 |---|---|---|---|---|---|
-| **C1** | Every incoming message is processed; signature checks cost CPU | **Rate limit** per device and message type (token bucket), plus a global cap; drop early on size and format | S | With a forged device name, an attacker can use up that device's allowance unless combined with B1 and B2 | Not started |
+| **C1** | Every incoming message is processed; signature checks cost CPU | **Rate limit** per device and message type (token bucket), plus a global cap; drop early on size and format | S | Without broker identities (B1, B2) the cap before authentication is shared: a sustained flood of one message type can still delay that type for everyone | **Implemented** |
 | **C2** | One thread handles all messages, so a flood delays rekeys | Separate queues with priority for revocation and a bounded worker pool | M | CPU is still finite | Not started |
 | **C3** | Repeated failures are only logged | Count failures, back off or block a source temporarily, show alerts on the dashboard | S | Needs B1 and B2 to know the real source | Not started |
-| **C4** | No limit on management API calls | Rate limits and request timeouts; slow down failed logins | S | – | Not started |
+| **C4** | No limit on management API calls | Rate limits and request timeouts; slow down failed logins | S | Limits are per client address; a distributed flood is not covered | **Implemented** |
 | **C5** | No record of who did what | Append-only, hash-chained **audit log** of joins, revokes and refreshes | S | A compromised controller can stop logging | Not started |
 
 ## C. Controller: restart, availability and keys
@@ -75,3 +75,31 @@ State these in the paper as assumptions.
 
 Related: [IMPLEMENTATION.md](IMPLEMENTATION.md) and
 [../formal_verification/SECURITY_FINDINGS.md](../formal_verification/SECURITY_FINDINGS.md).
+
+## What was implemented
+
+**C1, controller message limits** (`sim/limits.py`, `ControllerLimits`)
+
+| Message | Maximum size | All senders (per second, burst) | One authenticated device (per second, burst) |
+|---|---|---|---|
+| onboarding hello | 4,096 B | 500, 1,000 | 0.5, 6 |
+| onboarding request | 6,144 B | 200, 600 | 0.5, 6 |
+| key acknowledgement | 1,024 B | 2,000, 4,000 | 20, 100 |
+| resync request | 1,024 B | 500, 1,000 | 1, 10 |
+
+Size and the shared cap are checked before parsing or cryptography. The per-device cap is charged only after
+the sender is authenticated, so forged messages cannot use up a device's allowance. Refusals are reported at
+most once a second and counted on the page.
+
+**C4, HTTP API limits** (`LimitedServer`, `JsonHandler` in `sim/common.py`)
+
+| Limit | Value |
+|---|---|
+| Requests per client address | controller 100/s (burst 300); dashboard 50/s (burst 300); others 50/s (burst 200) |
+| Wrong credentials | 10, then one per 6 s (answer 429); a correct token is never blocked by this |
+| Concurrent connections | 64 |
+| Idle or slow client | disconnected after 10 s |
+| Request body | 64 KB |
+
+Health checks are exempt from the request limit.
+

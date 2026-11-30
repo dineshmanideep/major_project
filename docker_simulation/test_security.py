@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections import deque
@@ -28,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 from paho.mqtt.client import topic_matches_sub  # noqa: E402
 
 import generate  # noqa: E402
-from sim import common, provision  # noqa: E402
+from sim import common, limits, provision  # noqa: E402
 from sim.controller import Controller  # noqa: E402
 from sim.device import Device  # noqa: E402
 from src import pq_auth  # noqa: E402
@@ -309,6 +310,86 @@ class SecurityTests(unittest.TestCase):
         self.bus.pump()
         self.assertEqual(self.controller.sessions["vendor"], before_session)
         self.assertIsNone(device.session)
+
+    # ------------------------------------------------------------- rate limits
+    def test_token_bucket(self):
+        clock = [0.0]
+        limit = limits.RateLimiter(rate=2, burst=3, max_keys=2, clock=lambda: clock[0])
+        self.assertEqual([limit.allow("a") for _ in range(4)], [True, True, True, False])
+        self.assertTrue(limit.allow("b"))                       # keys are independent
+        clock[0] = 0.5                                          # one token returns
+        self.assertEqual([limit.allow("a"), limit.allow("a")], [True, False])
+        for name in "cdefg":
+            limit.allow(name)
+        self.assertLessEqual(len(limit._buckets), 2)            # bounded memory
+
+    def test_oversized_messages_are_dropped_before_any_work(self):
+        self.send("_bootstrap/vendor/onboarding-hello", b"x" * 100_000)
+        self.assertEqual(self.controller.limits.dropped["too_large"], 1)
+        self.assertEqual(self.bus.seen("rate_limited")[-1]["message"], "onboarding-hello")
+
+    def test_flood_is_capped_and_does_not_amplify_into_events(self):
+        clock = [0.0]
+        self.controller.limits = limits.ControllerLimits(clock=lambda: clock[0])
+        before = len(self.bus.events)
+        for _ in range(3000):
+            self.controller._on_message(None, None, SimpleNamespace(
+                topic="_bootstrap/vendor/onboarding-hello", payload=b'{"issued":1,"signature":"AA=="}'))
+        self.bus.pump()
+        self.assertEqual(self.controller.limits.dropped["total_rate"], 2000)    # only the burst was examined
+        self.assertLess(len(self.bus.events) - before, 20)
+        # other message types, and therefore existing members, are unaffected
+        self.controller.revoke(MOTOR, "vendor")
+        self.bus.pump()
+        self.assertEqual(self.dev["gateway"].lkh[MOTOR].key_version, 2)
+        self.controller.refresh(MOTOR)                           # needs acks to get through as well
+        self.bus.pump()
+        self.assertIn(("gateway", MOTOR, 3), self.controller.acks)
+        clock[0] = 5.0                                           # the flood stops: onboarding works again
+        self.dev["motor-01"].restart()
+        self.bus.pump()
+        self.assertIsNotNone(self.dev["motor-01"].session)
+
+    def test_forged_messages_do_not_use_a_devices_allowance(self):
+        for _ in range(200):
+            self.send("_bootstrap/vendor/onboarding-hello", b'{"issued":9999999999999,"signature":"AA=="}')
+        self.assertEqual(self.controller.limits.dropped["device_rate"], 0)
+        self.dev["vendor"].restart()
+        self.bus.pump()
+        self.assertIsNotNone(self.dev["vendor"].session)
+
+    def test_a_device_that_sends_too_often_is_limited_alone(self):
+        challenges = lambda name: len(self.bus.recorded(f"{name}/onboarding-challenge"))
+        before = challenges("vendor")
+        for _ in range(30):                                      # genuine, signed hellos
+            self.dev["vendor"]._send_hello()
+        self.bus.pump()
+        self.assertLessEqual(challenges("vendor") - before, 6)
+        self.assertGreater(self.controller.limits.dropped["device_rate"], 0)
+        self.dev["gateway"].restart()
+        self.bus.pump()
+        self.assertIsNotNone(self.dev["gateway"].session)
+
+    def test_http_api_limits(self):
+        class Handler(common.JsonHandler):
+            def do_GET(handler):  # noqa: N805
+                if not handler.has_token("right"):
+                    return handler.refuse("Authorization" in handler.headers)
+                handler.send_json(200, {})
+
+        server = common.LimitedServer(("127.0.0.1", 0), Handler, rate=0.001, burst=40)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/x"
+        try:
+            wrong = [common.post_json(url, None, token="wrong")[0] for _ in range(15)]
+            self.assertEqual(wrong, [401] * 10 + [429] * 5)       # guessing is slowed down
+            self.assertEqual(common.post_json(url, None, token="right")[0], 200)  # owner not locked out
+            codes = [common.post_json(url, None, token="right")[0] for _ in range(40)]
+            self.assertEqual(codes.count(200), 40 - 16)           # 40 requests in total, then refused
+            self.assertEqual(codes[-1], 429)
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_only_fresh_operator_commands_are_obeyed(self):
         gateway = self.dev["gateway"]

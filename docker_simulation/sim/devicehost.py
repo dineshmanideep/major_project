@@ -11,10 +11,9 @@ from __future__ import annotations
 import base64
 import re
 import threading
-from http.server import ThreadingHTTPServer
 from typing import Any
 
-from sim.common import PROVISION_DIR, JsonHandler, derive_event_key, load_public, load_token, load_topology, post_json
+from sim.common import LimitedServer, PROVISION_DIR, JsonHandler, derive_event_key, load_public, load_token, load_topology, post_json
 from sim.device import Device, DeviceSecrets
 from src import pq_auth
 
@@ -81,12 +80,12 @@ def main() -> None:
     class Handler(JsonHandler):
         def do_GET(self) -> None:  # noqa: N802
             if not self.has_token(host.token):
-                return self.send_json(401, {"error": "token required"})
+                return self.refuse("Authorization" in self.headers)
             self.send_json(200, {"devices": sorted(host.devices)})
 
         def do_POST(self) -> None:  # noqa: N802
             if not self.has_token(host.token):
-                return self.send_json(401, {"error": "token required"})
+                return self.refuse("Authorization" in self.headers)
             try:
                 body = self.read_json()
                 if self.path == "/devices":
@@ -98,7 +97,7 @@ def main() -> None:
             except (ValueError, KeyError, TypeError) as exc:
                 self.send_json(400, {"error": str(exc)})
 
-    ThreadingHTTPServer(("0.0.0.0", 8090), Handler).serve_forever()
+    LimitedServer(("0.0.0.0", 8090), Handler).serve_forever()
 
 
 if __name__ == "__main__":

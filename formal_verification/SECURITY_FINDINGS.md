@@ -37,6 +37,8 @@ Results: [scyther/SCYTHER_RESULTS.md](scyther/SCYTHER_RESULTS.md)
 | C5 | Anyone on the broker could send commands such as "go offline" | High | Commands signed by the operator, with time window and increasing number | Fixed |
 | C6 | Anyone could publish fake dashboard events | Medium | Per-component HMAC; duplicates dropped | Fixed |
 | C7 | Unauthenticated requests could flood onboarding and delay a device | Medium | Signed hello with increasing number | Fixed for this route |
+| C8 | The controller processed any number and size of messages | Medium | Size and rate limits before cryptography, per-device limits after authentication | Mitigated |
+| C9 | Management APIs had no request, connection or login-attempt limits | Medium | Request, connection, failed-login and timeout limits | Fixed |
 
 ## 4. Not fixed (known limits)
 
@@ -44,7 +46,8 @@ Results: [scyther/SCYTHER_RESULTS.md](scyther/SCYTHER_RESULTS.md)
 - The controller is a single point of failure and loses its trees and sessions on restart.
 - A freshly restarted component can accept one captured command, hello or sensor message again, because
   replay state is held in memory.
-- Flooding the broker, or flooding a component with messages it must verify, can still deny service.
+- Flooding the broker can still deny service; a sustained flood of one message type can still delay that
+  type at the controller.
 - An on-path attacker can delay onboarding (the challenge message is unsigned).
 - Management tokens travel over plain HTTP inside the simulation network.
 - Keys are plain files or process memory, with no hardware protection.
@@ -86,6 +89,8 @@ cryptographic algorithms are sound, and the component under attack has not just 
 - Key theft from another container
 - Unauthorised controller API access
 - Unauthorised dashboard access
+- Oversized message processing
+- Token guessing at high speed
 - Forged control command
 - Control command replay
 - Forged dashboard event
