@@ -96,7 +96,8 @@
 
   <section id="tab-tree" hidden>
     <div class="card">
-      <div class="row">Branch <select id="treeBranch"></select> View <select id="treeOp"></select></div>
+      <div class="row">Branch <select id="treeBranch"></select> View <select id="treeOp"></select>
+        <button data-act="refresh" title="New keys for every node, sent privately to each member">Refresh all keys</button></div>
       <div class="row" id="stepRow" hidden>
         <button class="step" data-step="1">1 Affected path</button><button class="step" data-step="2">2 New keys</button>
         <button class="step" data-step="3">3 Key package</button><button class="step" data-step="4">4 Members update</button>
@@ -248,6 +249,7 @@ function status(d) {
 }
 const statusClass = s => ({active:"ok", revoked:"bad", offline:"mut", stale:"warn", onboarding:"warn"}[s]);
 const statusTag = s => `<span class="tag ${statusClass(s)}">${s}</span>`;
+const verb = t => ({join:"added", revoke:"revoked", refresh:"refreshed"}[t] || t);
 const role = d => [d.publishes ? "publisher" : "", d.subscribes ? "subscriber" : ""].filter(Boolean).join(" + ") || "–";
 
 const REASONS = {
@@ -256,11 +258,20 @@ const REASONS = {
   replay: "an exact copy of a message already received",
   auth_failed: "failed the integrity check (tampered, forged or moved to another topic)",
   malformed: "not a valid encrypted envelope",
+  unknown_sender: "the sender is not a registered publisher of this branch",
+  wrong_topic: "the sender is not allowed to publish on this topic",
+  bad_signature: "the ML-DSA signature does not match the claimed sender (tampered, forged or impersonated)",
 };
 function describe(e) {
   const who = e.source, dev = e.device;
   switch (e.kind) {
-    case "rekey_broadcast": return `${dev} ${e.type === "join" ? "joined" : "was revoked from"} ${e.branch}: key v${e.key_version}, ${e.lkh_messages} broadcast ciphertext(s) vs ${e.unicast_messages} one-per-member.`;
+    case "rekey_bad_signature": return `${who} rejected a rekey message on ${e.branch}: ${e.error}.`;
+    case "insider_attack": return `${who} (insider) attempted to ${e.attack} on ${e.branch}.`;
+    case "insider_attack_skipped": return `${who} could not run the insider attack: ${e.reason}.`;
+    case "credential_replay_rejected": return `${who} rejected a replayed key delivery.`;
+    case "resync_replay_rejected": return `Controller rejected a replayed resync request from ${dev}.`;
+    case "onboard_response_ignored": return `${who} ignored an onboarding response: ${e.reason}.`;
+    case "rekey_broadcast": if (e.type === "refresh") return `All keys of ${e.branch} were refreshed (key v${e.key_version}), sent privately to ${e.private_messages} members.`; return `${dev} ${e.type === "join" ? "joined" : "was revoked from"} ${e.branch}: key v${e.key_version}, ${e.lkh_messages} broadcast ciphertext(s) vs ${e.unicast_messages} one-per-member.`;
     case "rekey_applied": return `${who} updated ${e.branch} to key v${e.key_version}.`;
     case "credential_installed": return `${who} received its keys for ${e.branch} (v${e.key_version}).`;
     case "rekey_failed": return `${who} could not open the key package for ${e.branch}: it holds none of the wrapping keys.`;
@@ -286,7 +297,7 @@ function renderHeader() {
   const lat = S.e2e_latency_ms, t = S.totals;
   set("kpi", [["devices", S.devices.length], ["published", t.published], ["decrypted", t.decrypt_ok], ["rejected", t.decrypt_reject],
     ["ms median latency", fmt(lat.p50)], ["ms p95", fmt(lat.p95)]].map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join(""));
-  const notable = ["rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
+  const notable = ["rekey_bad_signature","insider_attack","insider_attack_skipped","rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
   const seen = new Set(), lines = [];
   for (let i = events.length - 1; i >= 0 && lines.length < 3; i--) {
     const e = events[i]; if (!notable.includes(e.kind)) continue;
@@ -307,7 +318,7 @@ function renderOverview() {
     <div>Members (${i.members.length}): ${i.members.map(m => { const d = device(m); return `<a href="#" data-device="${esc(m)}">${esc(m)}</a>${d && status(d) !== "active" ? ` <span class="${statusClass(status(d))}">(${status(d)})</span>` : ""}`; }).join(", ")}</div>
     <div class="mut">Revoked: ${esc(i.revoked.join(", ") || "none")}</div></div>`; }).join(""));
   set("rekeys", S.rekeys.length ? `<table><tr><th>Time</th><th>Change</th><th>Branch</th><th>Key v</th><th>Members</th><th>LKH broadcast</th><th>Private</th><th>One-per-member</th><th>Bytes</th><th>All updated (ms)</th></tr>${
-    S.rekeys.slice().reverse().map(r => `<tr class="pick" data-open-op="${r.key_version}" data-branch="${esc(r.branch)}"><td>${clock(r.ts)}</td><td>${r.type === "join" ? "added" : "revoked"} <b>${esc(r.device)}</b></td><td><code>${esc(r.branch)}</code></td><td>${r.key_version}</td><td>${r.members_before} → ${r.members_after}</td><td>${r.lkh_messages}</td><td>${r.private_messages}</td><td>${r.unicast_messages}</td><td>${r.lkh_bytes}</td><td>${convergence(r)}</td></tr>`).join("")}</table><div class="mut">Click a row to see it on the tree.</div>`
+    S.rekeys.slice().reverse().map(r => `<tr class="pick" data-open-op="${r.key_version}" data-branch="${esc(r.branch)}"><td>${clock(r.ts)}</td><td>${verb(r.type)} <b>${esc(r.device)}</b></td><td><code>${esc(r.branch)}</code></td><td>${r.key_version}</td><td>${r.members_before} → ${r.members_after}</td><td>${r.lkh_messages}</td><td>${r.private_messages}</td><td>${r.unicast_messages}</td><td>${r.lkh_bytes}</td><td>${convergence(r)}</td></tr>`).join("")}</table><div class="mut">Click a row to see it on the tree.</div>`
     : '<div class="mut">No changes yet. Revoke a member in the Key tree tab.</div>');
   options("logDevice", [["", "all sources"], ["controller", "controller"], ["attacker", "attacker"], ...S.devices.map(d => d.id).sort().map(i => [i, i])]);
   const src = $("logDevice").value, kind = $("logKind").value, q = $("logSearch").value.toLowerCase();
@@ -374,7 +385,7 @@ function renderTree() {
   if (!C) { set("treeSvg", '<div class="bad">Controller unavailable.</div>'); return; }
   options("treeBranch", branches().map(b => [b, b]));
   const b = $("treeBranch").value, info = C.branches[b];
-  options("treeOp", [["live", `Live tree (key v${info.key_version})`], ...info.ops.slice().reverse().map(o => [String(o.key_version), `v${o.key_version}: ${o.type === "join" ? "added" : "revoked"} ${o.device}`])]);
+  options("treeOp", [["live", `Live tree (key v${info.key_version})`], ...info.ops.slice().reverse().map(o => [String(o.key_version), `v${o.key_version}: ${verb(o.type)} ${o.device}`])]);
   if (selOp !== "live" && !currentOpMeta()) { selOp = "live"; opData = null; }
   $("treeOp").value = selOp;
   const showing = selOp !== "live" && opData && opData.branch === b && String(opData.key_version) === selOp;
@@ -399,6 +410,10 @@ function renderTree() {
            : `Step 3: one broadcast with ${op.wraps.length} ciphertext(s). An arrow from X to Y means "new key Y, encrypted under key X". ${op.device} holds none of those keys.`,
       rk ? `Step 4: ${Object.keys(rk.applied).length} of ${op.members.length} members updated${rk.convergence_ms !== null ? ` in ${rk.convergence_ms} ms` : ""}.` : "Step 4: timing for this change is no longer available.",
     ][step - 1];
+    if (op.type === "refresh") text = ["Step 1: every key is about to be replaced (tree before the refresh).",
+      "Step 2: the controller generated new random keys for every node.",
+      `Step 3: nothing is broadcast. Each of the ${op.unicast.length} members gets its path keys privately under its session key, so a stolen old key is useless.`,
+      rk ? `Step 4: ${Object.keys(rk.applied).length} of ${op.members.length} members updated${rk.convergence_ms !== null ? ` in ${rk.convergence_ms} ms` : ""}.` : "Step 4: timing is no longer available."][step - 1];
     set("pkg", `<table><tr><th>New key for node</th><th>Encrypted under node</th><th>Which key</th></tr>${op.wraps.map(w => `<tr><td>${w.target}</td><td>${w.under}</td><td>${w.under_kind}</td></tr>`).join("") || '<tr><td colspan="3">nothing broadcast</td></tr>'}</table>${op.unicast.length ? `<div>Sent privately (under each session key) to: <b>${esc(op.unicast.join(", "))}</b> — if not yet onboarded, right after onboarding.</div>` : ""}`);
   } else {
     if (selDevice && info.members.includes(selDevice)) pathOf(nodes, selDevice).forEach(i => classes.set(i, "path"));
@@ -451,6 +466,8 @@ function renderDevices() {
     <div class="row" style="margin-top:8px">
       ${d.offline ? `<button class="primary" data-cmd="online">Bring online</button>` : `<button data-cmd="offline">Take offline</button>`}
       <button data-cmd="restart">Restart</button>
+      <button data-cmd="attack_forge_rekey" title="This device tries to push its own group key">Insider: forge rekey</button>
+      <button data-cmd="attack_impersonate" title="This device publishes as another sensor">Insider: impersonate</button>
       ${mine.map(b => `<button class="danger" data-revoke="${esc(d.id)}" data-branch="${esc(b)}" ${C.branches[b].members.length <= 2 ? "disabled" : ""}>Revoke from ${esc(b.split("/").slice(-1)[0])}</button>`).join("")}
       ${others.map(b => `<button data-add="${esc(d.id)}" data-branch="${esc(b)}">Add to ${esc(b.split("/").slice(-1)[0])}</button>`).join("")}
     </div>
@@ -659,7 +676,8 @@ document.addEventListener("click", ev => {
   else if (d.act === "join") {
     const name = $("joinName").value.trim(); if (!name) return toast("Enter a device name first.", true);
     join(name, $("treeBranch").value, $("joinRole").value).then(o => { if (o) $("joinName").value = ""; });
-  } else if (d.act === "expStart") post("/api/experiment", {branch:$("expBranch").value, count:+$("expCount").value, rejoin:$("expRejoin").checked}, "Experiment started.");
+  } else if (d.act === "refresh") post("/api/refresh", {branch:$("treeBranch").value}, o => `Refreshed all keys (v${o.key_version}).`).then(o => { if (o) openOp(o.branch, o.key_version); });
+  else if (d.act === "expStart") post("/api/experiment", {branch:$("expBranch").value, count:+$("expCount").value, rejoin:$("expRejoin").checked}, "Experiment started.");
   else if (d.act === "expStop") post("/api/experiment/stop", {}, "Stopping the experiment.");
   else if (d.act === "scaling") { el.disabled = true; getJson("/api/scaling").then(s => { scaling = s; render(); }).catch(e => toast(e.message, true)).finally(() => el.disabled = false); }
   else if (d.act === "netApply") post("/api/netem", {target:$("netTarget").value, delay_ms:+$("netDelay").value, loss_pct:+$("netLoss").value}, "Network setting sent.");

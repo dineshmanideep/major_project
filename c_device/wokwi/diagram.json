@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "author": "MP-1",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-lcd2004", "id": "lcd", "top": -150, "left": 130, "attrs": { "pins": "i2c" } },
+    { "type": "wokwi-led", "id": "ok", "top": 60, "left": 150, "attrs": { "color": "green", "label": "accepted" } },
+    { "type": "wokwi-led", "id": "bad", "top": 60, "left": 200, "attrs": { "color": "red", "label": "rejected" } },
+    { "type": "wokwi-led", "id": "busy", "top": 60, "left": 250, "attrs": { "color": "yellow", "label": "keys" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 140, "left": 150, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 160, "left": 200, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r3", "top": 180, "left": 250, "attrs": { "value": "220" } },
+    { "type": "wokwi-pushbutton", "id": "btn", "top": 220, "left": 180, "attrs": { "color": "blue", "label": "offline" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:25", "r1:1", "green", [] ], [ "r1:2", "ok:A", "green", [] ], [ "ok:C", "esp:GND.2", "black", [] ],
+    [ "esp:26", "r2:1", "red", [] ], [ "r2:2", "bad:A", "red", [] ], [ "bad:C", "esp:GND.2", "black", [] ],
+    [ "esp:27", "r3:1", "yellow", [] ], [ "r3:2", "busy:A", "yellow", [] ], [ "busy:C", "esp:GND.2", "black", [] ],
+    [ "esp:14", "btn:1.l", "blue", [] ], [ "btn:2.l", "esp:GND.1", "black", [] ],
+    [ "lcd:SDA", "esp:21", "orange", [] ], [ "lcd:SCL", "esp:22", "purple", [] ],
+    [ "lcd:VCC", "esp:5V", "red", [] ], [ "lcd:GND", "esp:GND.3", "black", [] ]
+  ],
+  "dependencies": {}
+}

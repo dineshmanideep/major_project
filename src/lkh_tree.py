@@ -239,6 +239,18 @@ class LkhTree:
 
         return self.get_root_key(), rekey_package
 
+    def refresh(self) -> bytes:
+        """Replace every node key without a membership change.
+
+        The new keys must be sent to each member privately (under its session
+        key), never wrapped under old tree keys: that is what locks out someone
+        who stole an old key. Costs one private message per member.
+        """
+        for node in self.nodes.values():
+            node.key = os.urandom(KEY_LENGTH)
+        self.key_version += 1
+        return self.get_root_key()
+
     def _depth(self, node_id: int) -> int:
         depth = 0
         parent = self.nodes[node_id].parent_id

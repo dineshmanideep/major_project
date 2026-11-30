@@ -87,7 +87,7 @@ def run_demo(emit: Callable[[str], None] = print) -> SimulationReport:
         onboarding_controller.onboard(client)
     distributor.session_key_for = onboarding_controller.session_key_for
     distributor.acknowledgement_received = onboarding_controller.acknowledged
-    emit("  device requests and controller responses are Ed25519-signed")
+    emit("  device requests and controller responses are ML-DSA-44 signed")
     emit("  ML-KEM shared secrets establish separate encrypted key-update channels\n")
 
     emit("2. Controller provisions initial encrypted branch credentials")

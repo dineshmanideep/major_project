@@ -1,9 +1,12 @@
 """Trusted Key Controller service.
 
-* ML-KEM-512 + Ed25519 authenticated onboarding over the (untrusted) broker.
+* Post-quantum onboarding over the (untrusted) broker: a fresh challenge,
+  ML-KEM-512 key establishment and ML-DSA-44 signatures.
+* Every rekey broadcast is signed with ML-DSA-44.
 * Owns one LKH tree per branch; sends each member its path keys, encrypted
   under that member's ML-KEM-derived session key.
-* Revocation = LKH rekey: one broadcast package of O(log N) ciphertexts.
+* Revocation / join = LKH rekey: one signed broadcast of O(log N) ciphertexts.
+* Refresh: new tree keys sent privately to every member (heals a leaked key).
 * Resync: a member that missed a broadcast asks for its current path keys;
   revoked devices are refused.
 * A small HTTP API (health / state / revoke) used by the dashboard.
@@ -20,17 +23,19 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pqcrypto.kem import ml_kem_512
 
 from sim.common import (
-    BOOTSTRAP, CONTROL, PROVISION_DIR, EventEmitter, JsonHandler, apply_netem, canonical,
-    connect_with_retry, fingerprint, load_private, load_public, load_topology, new_client, resync_aad,
-    session_key,
+    BOOTSTRAP, CONTROL, PROVISION_DIR, EventEmitter, JsonHandler, apply_netem, connect_with_retry,
+    fingerprint, load_private, load_public, load_topology, new_client, session_aad, session_key,
 )
-from src.lkh_tree import LkhError, LkhTree, serialise_rekey_package
-from src.simulated_key_distribution import _UPDATE_VERSION, _ack_aad, _aad as update_aad
+from src import pq_auth
+from src.lkh_tree import LkhError, LkhTree
+
+CHALLENGE_LIFETIME_S = 60.0
+MAX_PENDING_CHALLENGES = 8
 
 
 class Controller:
@@ -62,6 +67,10 @@ class Controller:
         self.revoked: dict[str, list[str]] = {b: [] for b in self.trees}
         self.sessions: dict[str, bytes] = {}
         self.acks: set[tuple[str, str, int]] = set()
+        self.challenges: dict[str, dict[str, float]] = {}
+        self.update_counter: dict[str, int] = {}
+        self.resync_seen: dict[str, int] = {}
+        self.publish_topic = {d: c["publish"]["topic"] for d, c in topology["devices"].items() if c.get("publish")}
         self.ops: dict[str, list[dict[str, Any]]] = {b: [] for b in self.trees}
 
     def reset(self) -> dict[str, Any]:
@@ -77,6 +86,7 @@ class Controller:
 
     def _on_connect(self, client, userdata, flags, rc, props=None) -> None:  # type: ignore[no-untyped-def]
         client.subscribe([
+            (f"{BOOTSTRAP}/+/onboarding-hello", 1),
             (f"{BOOTSTRAP}/+/onboarding-request", 1),
             (f"{BOOTSTRAP}/+/branch-key-ack", 1),
             (f"{BOOTSTRAP}/+/resync-request", 1),
@@ -94,7 +104,9 @@ class Controller:
             return
         device_id, kind = parts[1], parts[2]
         try:
-            if kind == "onboarding-request":
+            if kind == "onboarding-hello":
+                self._handle_hello(device_id)
+            elif kind == "onboarding-request":
                 self._handle_onboarding(device_id, msg.payload)
             elif kind == "branch-key-ack":
                 self._handle_ack(device_id, msg.payload)
@@ -117,33 +129,69 @@ class Controller:
             self.events.emit("netem_failed", error=str(exc))
 
     # ------------------------------------------------------------- onboarding
+    def _handle_hello(self, device_id: str) -> None:
+        """Step 1: hand out a fresh, single-use challenge."""
+        if device_id not in self.device_pub:
+            self.events.emit("onboard_rejected", device=device_id, reason="unknown device")
+            return
+        challenge = os.urandom(24).hex()
+        with self.lock:
+            now = time.time()
+            pending = {c: t for c, t in self.challenges.get(device_id, {}).items() if t > now}
+            while len(pending) >= MAX_PENDING_CHALLENGES:
+                pending.pop(next(iter(pending)))
+            pending[challenge] = now + CHALLENGE_LIFETIME_S
+            self.challenges[device_id] = pending
+        self.client.publish(f"{BOOTSTRAP}/{device_id}/onboarding-challenge",
+                            json.dumps({"v": 2, "device_id": device_id, "challenge": challenge}), qos=1)
+
     def _handle_onboarding(self, device_id: str, payload: bytes) -> None:
         if device_id not in self.device_pub:
             self.events.emit("onboard_rejected", device=device_id, reason="unknown device")
             return
         try:
             data = json.loads(payload)
-            if data.get("v") != 1 or data.get("device_id") != device_id:
-                raise ValueError("bad request envelope")
-            kem_public = base64.b64decode(data["kem_public_key"], validate=True)
-            signature = base64.b64decode(data["signature"], validate=True)
-            self.device_pub[device_id].verify(signature, canonical("request", device_id, kem_public))
-        except (ValueError, KeyError, InvalidSignature) as exc:
-            self.events.emit("onboard_rejected", device=device_id, reason=f"invalid request: {exc!r}")
+            challenge, kem_b64 = data["challenge"], data["kem_public_key"]
+            signed = {"device_id": device_id, "challenge": challenge, "kem_public_key": kem_b64}
+            if not pq_auth.verify(self.device_pub[device_id], "onboard-request", signed, data["signature"]):
+                raise ValueError("bad signature")
+            kem_public = base64.b64decode(kem_b64, validate=True)
+        except (ValueError, KeyError, TypeError) as exc:
+            self.events.emit("onboard_rejected", device=device_id, reason=f"invalid request: {exc}")
+            return
+        with self.lock:
+            # consumed here, so a recorded request can never be accepted again
+            expires = self.challenges.get(device_id, {}).pop(challenge, 0)
+        if expires < time.time():
+            self.events.emit("onboard_rejected", device=device_id, reason="unknown, used or expired challenge")
             return
 
         ciphertext, shared_secret = ml_kem_512.encaps(kem_public)
         with self.lock:
-            self.sessions[device_id] = session_key(shared_secret, device_id)
+            self.sessions[device_id] = session_key(shared_secret, device_id, challenge)
+            self.update_counter[device_id] = 0
+            self.resync_seen[device_id] = 0
+        signed = {"device_id": device_id, "challenge": challenge, "kem_public_key": kem_b64,
+                  "kem_ciphertext": base64.b64encode(ciphertext).decode()}
         response = json.dumps({
-            "v": 1, "device_id": device_id,
-            "kem_ciphertext": base64.b64encode(ciphertext).decode(),
-            "signature": base64.b64encode(self.identity.sign(canonical("response", device_id, ciphertext))).decode(),
+            "v": 2, "device_id": device_id, "challenge": challenge, "kem_ciphertext": signed["kem_ciphertext"],
+            "signature": pq_auth.sign(self.identity, "onboard-response", signed),
         }, sort_keys=True).encode()
         self.client.publish(f"{BOOTSTRAP}/{device_id}/onboarding-response", response, qos=1)
         self.events.emit("onboarded", device=device_id, kem_ct_bytes=len(ciphertext))
         for branch in self.membership[device_id]:
             self._send_branch_update(device_id, branch)
+
+    def _publisher_entry(self, device_id: str, branch: str) -> dict[str, str] | None:
+        topic = self.publish_topic.get(device_id)
+        if topic is None or not topic.startswith(branch + "/"):
+            return None
+        return {"topic": topic, "public_key": base64.b64encode(self.device_pub[device_id]).decode()}
+
+    def _directory(self, branch: str) -> dict[str, dict[str, str]]:
+        """Who may publish on this branch, and the key that verifies each of them."""
+        entries = {d: self._publisher_entry(d, branch) for d in sorted(self.trees[branch].members)}
+        return {d: e for d, e in entries.items() if e}
 
     def _send_branch_update(self, device_id: str, branch: str) -> bool:
         with self.lock:
@@ -156,18 +204,21 @@ class Controller:
                 return False
             version = tree.key_version
             body = json.dumps({
-                "root_key": base64.b64encode(tree.get_root_key()).decode(),
                 "path_keys": {str(n): base64.b64encode(k).decode() for n, k in tree.get_path_keys(device_id).items()},
+                "publishers": self._directory(branch),
             }, sort_keys=True).encode()
+            self.update_counter[device_id] = counter = self.update_counter.get(device_id, 0) + 1
             nonce = os.urandom(12)
-            ct = AESGCM(session).encrypt(nonce, body, update_aad(device_id, branch, version))
+            ct = AESGCM(session).encrypt(nonce, body, session_aad("update", device_id, branch, counter) +
+                                         version.to_bytes(8, "big"))
             envelope = {
-                "v": _UPDATE_VERSION, "branch": branch, "key_version": version,
+                "v": 2, "branch": branch, "key_version": version, "counter": counter,
                 "nonce": base64.b64encode(nonce).decode(), "ciphertext": base64.b64encode(ct).decode(),
             }
             fp = fingerprint(tree.get_root_key())
-        self.client.publish(f"{BOOTSTRAP}/{device_id}/branch-key-update",
-                            json.dumps(envelope, sort_keys=True).encode(), qos=1)
+            # published under the lock so counters leave in order
+            self.client.publish(f"{BOOTSTRAP}/{device_id}/branch-key-update",
+                                json.dumps(envelope, sort_keys=True).encode(), qos=1)
         self.events.emit("branch_update_sent", device=device_id, branch=branch,
                          key_version=version, key_fp=fp, bytes=len(ct))
         return True
@@ -181,7 +232,7 @@ class Controller:
             nonce = base64.b64decode(data["nonce"], validate=True)
             ct = base64.b64decode(data["ciphertext"], validate=True)
             branch, version = data["branch"], data["key_version"]
-            if AESGCM(session).decrypt(nonce, ct, _ack_aad(device_id, branch, version)) == b"installed":
+            if AESGCM(session).decrypt(nonce, ct, session_aad("ack", device_id, branch, version)) == b"installed":
                 self.acks.add((device_id, branch, version))
                 self.events.emit("ack_verified", device=device_id, branch=branch, key_version=version)
         except (ValueError, KeyError, InvalidTag, TypeError):
@@ -193,13 +244,18 @@ class Controller:
             return
         try:
             data = json.loads(payload)
-            branch = data["branch"]
+            branch, counter = data["branch"], data["counter"]
             nonce = base64.b64decode(data["nonce"], validate=True)
             ct = base64.b64decode(data["ciphertext"], validate=True)
-            if AESGCM(session).decrypt(nonce, ct, resync_aad(device_id, branch)) != b"resync":
+            if AESGCM(session).decrypt(nonce, ct, session_aad("resync", device_id, branch, counter)) != b"resync":
                 return
         except (ValueError, KeyError, InvalidTag, TypeError):
             return
+        with self.lock:
+            if counter <= self.resync_seen.get(device_id, 0):
+                self.events.emit("resync_replay_rejected", device=device_id, branch=branch)
+                return
+            self.resync_seen[device_id] = counter
         if branch not in self.trees or branch not in self.membership.get(device_id, []):
             return
         ok = self._send_branch_update(device_id, branch)
@@ -234,9 +290,13 @@ class Controller:
         self.ops[branch] = (self.ops[branch] + [op])[-30:]
         return op
 
-    def _broadcast(self, branch: str, device_id: str, op: dict[str, Any], payload: bytes,
-                   before_count: int) -> dict[str, Any]:
+    def _broadcast(self, branch: str, device_id: str, op: dict[str, Any], package: list[dict[str, Any]],
+                   before_count: int, added: dict[str, Any] | None = None,
+                   removed: list[str] | None = None) -> dict[str, Any]:
         kind, members = op["type"], op["members"]
+        payload = b""
+        if kind != "refresh":  # a refresh is private messages only
+            payload = pq_auth.build_rekey(self.identity, branch, op["key_version"], package, added, removed)
         result = {
             "type": kind, "branch": branch, "device": device_id, "key_version": op["key_version"],
             "key_fp": next(n["fp"] for n in op["after"] if n["id"] == 1),
@@ -249,7 +309,8 @@ class Controller:
         self.events.emit("rekey_broadcast", **result)
         for member in op["unicast"]:
             self._send_branch_update(member, branch)
-        self.client.publish(f"{BOOTSTRAP}/{branch}/lkh-rekey", payload, qos=1)
+        if payload:
+            self.client.publish(f"{BOOTSTRAP}/{branch}/lkh-rekey", payload, qos=1)
         return result
 
     def revoke(self, branch: str, device_id: str) -> dict[str, Any]:
@@ -264,10 +325,11 @@ class Controller:
                 raise ValueError(str(exc)) from exc
             self.revoked[branch].append(device_id)
             op = self._record(tree, branch, "revoke", device_id, before, package, [])
-            result = self._broadcast(branch, device_id, op, serialise_rekey_package(package), before_count)
+            result = self._broadcast(branch, device_id, op, package, before_count, removed=[device_id])
         return {**result, "revoked": device_id}
 
-    def join(self, branch: str, device_id: str, fresh: bool = False) -> dict[str, Any]:
+    def join(self, branch: str, device_id: str, fresh: bool = False,
+             publish_topic: str | None = None) -> dict[str, Any]:
         with self.lock:
             tree = self.trees.get(branch)
             if tree is None:
@@ -283,6 +345,10 @@ class Controller:
             except LkhError as exc:
                 raise ValueError(str(exc)) from exc
             self.device_pub[device_id] = load_public(public_path)
+            if fresh:
+                self.publish_topic.pop(device_id, None)
+                if isinstance(publish_topic, str) and publish_topic.startswith(branch + "/"):
+                    self.publish_topic[device_id] = publish_topic
             if fresh:  # a newly created device must onboard before it gets keys
                 self.sessions.pop(device_id, None)
                 self.membership[device_id] = []
@@ -294,8 +360,21 @@ class Controller:
             # Private (unicast) path keys: the moved member and, if already onboarded, the newcomer.
             unicast = [d for d in (displaced, device_id) if d]
             op = self._record(tree, branch, "join", device_id, before, package, unicast)
-            result = self._broadcast(branch, device_id, op, serialise_rekey_package(package), before_count)
+            entry = self._publisher_entry(device_id, branch)
+            result = self._broadcast(branch, device_id, op, package, before_count,
+                                     added={device_id: entry} if entry else None)
         return {**result, "joined": device_id, "displaced": displaced}
+
+    def refresh(self, branch: str) -> dict[str, Any]:
+        """New keys for the whole tree, sent under session keys: heals a leaked key."""
+        with self.lock:
+            tree = self.trees.get(branch)
+            if tree is None:
+                raise ValueError(f"unknown branch {branch}")
+            before = self._snapshot(tree)
+            tree.refresh()
+            op = self._record(tree, branch, "refresh", "all members", before, [], sorted(tree.members))
+            return self._broadcast(branch, "all members", op, [], len(tree.members))
 
     def state(self) -> dict[str, Any]:
         with self.lock:
@@ -326,11 +405,13 @@ class Controller:
             for n in (4, 8, 16, 32, 64, 128, 256, 512, 1024):
                 tree = LkhTree("scaling", [f"m{i:05d}" for i in range(n)])
                 _, revoke_package = tree.revoke_member("m00000")
+                signed_revoke = pq_auth.build_rekey(self.identity, "scaling", tree.key_version, revoke_package,
+                                                    removed=["m00000"])
                 _, join_package, displaced = tree.add_member("new")
                 rows.append({
                     "n": n, "lkh_revoke": len(revoke_package), "unicast_revoke": n - 1,
                     "lkh_join": len(join_package) + 1 + (1 if displaced else 0), "unicast_join": n,
-                    "revoke_bytes": len(serialise_rekey_package(revoke_package)),
+                    "revoke_bytes": len(signed_revoke),
                 })
             self._scaling = rows
         return self._scaling
@@ -361,7 +442,10 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
                 if self.path == "/revoke":
                     self.send_json(200, controller.revoke(body["branch"], body["device_id"]))
                 elif self.path == "/join":
-                    self.send_json(200, controller.join(body["branch"], body["device_id"], bool(body.get("fresh"))))
+                    self.send_json(200, controller.join(body["branch"], body["device_id"], bool(body.get("fresh")),
+                                                        body.get("publish_topic")))
+                elif self.path == "/refresh":
+                    self.send_json(200, controller.refresh(body["branch"]))
                 elif self.path == "/reset":
                     self.send_json(200, controller.reset())
                 else:

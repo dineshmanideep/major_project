@@ -135,6 +135,13 @@ class LkhTreeTests(unittest.TestCase):
         # the genuine package still applies afterwards
         self.assertEqual(client.process_rekey_package(package, tree.key_version), tree.get_root_key())
 
+    def test_lkh_refresh_replaces_every_key(self):
+        tree = LkhTree(BRANCH, ["a", "b", "c", "d"])
+        before = {node_id: node.key for node_id, node in tree.nodes.items()}
+        tree.refresh()
+        self.assertEqual(tree.key_version, 2)
+        self.assertFalse(set(before.values()) & {node.key for node in tree.nodes.values()})
+
     def _check_join(self, tree, clients, newcomer):
         old_root = tree.get_root_key()
         new_root, pkg, displaced = tree.add_member(newcomer)

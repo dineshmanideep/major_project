@@ -9,12 +9,19 @@ AES-256-GCM envelopes, LKH tree) unchanged. How it works is in
 | Container | Role |
 |---|---|
 | `mosquitto` | Stock Eclipse Mosquitto – untrusted broker |
-| `provision` | One-shot: creates Ed25519 identities (models manufacturing) |
-| `controller` | Key Controller: ML-KEM-512 onboarding, LKH trees, revoke/join/resync (127.0.0.1:8080) |
+| `provision` | One-shot: creates ML-DSA-44 identities (models manufacturing) |
+| `controller` | Key Controller: ML-KEM-512 + ML-DSA-44 onboarding, LKH trees, revoke/join/refresh/resync (127.0.0.1:8080) |
 | `dev-*` / `swarm-*` | Devices from `topology.json` (1..N per container) |
 | `devicehost` | Runs devices you add while the simulation is live |
 | `attacker` | Sniffs, replays, tampers, redirects, forges (127.0.0.1:8081) |
 | `dashboard` | Web UI + metrics collector (http://localhost:8000) |
+
+**Post-quantum:** every public-key operation uses ML-KEM-512 (key establishment) or ML-DSA-44
+(signatures); data protection uses AES-256-GCM and HKDF/HMAC-SHA-256. There is no classical
+public-key cryptography in this folder.
+
+> Upgrading from an older version: run `docker compose down -v` (old identity keys are incompatible),
+> then `docker compose up -d --build`.
 
 ## Requirements
 - Docker (with Compose v2) – tested with Docker 29 on Linux
@@ -40,14 +47,18 @@ Open **http://localhost:8000**. Within about 10 s every device is `active`.
 | **Charts & experiments** | Batch revoke/re-add runs, CSV download, charts with PNG export, scaling computation for 4–1024 members |
 | **Network & attacks** | Replay, tamper, redirect, forge; delay/loss per container |
 
+Also: **Key tree → Refresh all keys** (new keys sent privately to each member), and on a device panel
+**Insider: forge rekey** / **Insider: impersonate** (a legitimate member attacking; both are rejected).
+
 **Reset simulation** (top right, click twice) restores the original trees, removes added devices and clears statistics.
 
 ### Five-minute demo
 1. *Key tree*: click `vendor` → **Revoke** → press **Play**.
 2. *Key tree*: type `vendor` in "Add member" → **Add member**. Then add a new name such as `historian`.
 3. *Devices*: take `motor-01` offline, revoke another member, bring it online: it shows `stale`, resyncs, and returns to `active`.
-4. *Network & attacks*: press **Tamper** and read the rejection reason.
-5. *Charts*: run an experiment, press **Compute** for the scaling chart.
+4. *Network & attacks*: press **Tamper** and read the rejection reason (`bad_signature`).
+5. *Devices*: select `vendor`, press **Insider: forge rekey**, then **Insider: impersonate**: both are refused.
+6. *Charts*: run an experiment, press **Compute** for the scaling chart.
 
 Stop and clean up (`-v` drops provisioned keys so the next run is fresh):
 ```bash
@@ -73,11 +84,17 @@ Each row is one key change: type, LKH broadcast ciphertexts, private messages, b
 
 ## Tests
 ```bash
+# attack tests against the real controller/device code, no Docker needed
+cd docker_simulation && ../.venv/bin/python -m unittest test_security
+# end-to-end and browser tests (default factory topology)
 docker compose down -v && python3 generate.py && docker compose up -d --build
-python3 e2e_test.py                       # end-to-end checks of every feature (resets the simulation)
-cd .. && .venv/bin/python -m unittest tests.test_lkh   # tree unit tests incl. join/revoke churn
+python3 e2e_test.py
+docker compose down -v && docker compose up -d && sleep 15 && node ui_test.mjs   # Node >= 22 and Chrome
+# formal verification
+cd ../formal_verification/protocol && python3 run.py
+# tree unit tests
+cd ../.. && .venv/bin/python -m unittest tests.test_lkh
 ```
-`e2e_test.py` expects the default factory topology.
 
 ## Useful commands
 ```bash
@@ -88,6 +105,7 @@ curl localhost:8080/state                   # controller view (members, versions
 curl -X POST localhost:8000/api/revoke -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
 curl -X POST localhost:8000/api/join   -d '{"branch":"factory/line3/motor","device_id":"vendor"}'
 curl -X POST localhost:8000/api/attack -d '{"attack":"tamper"}'
+curl -X POST localhost:8000/api/refresh -d '{"branch":"factory/line3/motor"}'
 docker compose exec mosquitto mosquitto_sub -t 'factory/#' -v     # what the broker carries
 ```
 

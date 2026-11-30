@@ -1,0 +1,4 @@
+[wokwi]
+version = 1
+firmware = "../esp32/build-wokwi/flash.bin"
+elf = "../esp32/build-wokwi/mp1_device.elf"

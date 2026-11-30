@@ -1,0 +1,26 @@
+(* Refresh (sim/controller.py refresh): every tree key is replaced and sent to
+   each member privately under its session key, never under an old tree key.
+   The attacker has stolen ALL old tree keys of member d1's path. *)
+free K1, K2, K5: key [private].               (* old keys, stolen *)
+free K1new, K2new, K5new: key [private].
+free sessD1: key [private].
+free secretAfterRefresh: bitstring [private].
+event Reached().
+
+query attacker(secretAfterRefresh).
+query attacker(K1new).
+query event(Reached()).
+
+let Controller =
+    new x: bitstring;
+    out(c, (x, aead((k2b(K5new), k2b(K2new), k2b(K1new)), sessD1, x, tUPDATE)));
+    new nt: bitstring; out(c, aead(secretAfterRefresh, kdf(K1new, tSpeed), nt, tMSG)).
+
+let D1 =
+    in(c, (x: bitstring, m: bitstring));
+    let (k2b(k5: key), k2b(k2: key), k2b(k1: key)) = adec(m, sessD1, x, tUPDATE) in
+    event Reached().
+
+process
+    out(c, (K1, K2, K5));
+    ( Controller | D1 )

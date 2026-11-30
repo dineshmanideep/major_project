@@ -17,10 +17,9 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
+from src import pq_auth
 from src.topic_keys import KEY_LENGTH
 
 BROKER_HOST = os.environ.get("BROKER_HOST", "mosquitto")
@@ -44,41 +43,40 @@ def fingerprint(key: bytes) -> str:
     return hashlib.sha256(b"fp" + key).hexdigest()[:8]
 
 
-# ---------------------------------------------------------------- identities
-def save_identity(directory: Path, name: str, private: Ed25519PrivateKey) -> None:
+# ------------------------------------------------- identities (ML-DSA-44)
+def save_identity(directory: Path, name: str) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{name}.key").write_bytes(
-        private.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-    )
-    (directory / f"{name}.pub").write_bytes(
-        private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    )
+    public_key, secret_key = pq_auth.generate_keypair()
+    (directory / f"{name}.key").write_bytes(secret_key)
+    (directory / f"{name}.pub").write_bytes(public_key)
 
 
-def load_private(path: Path) -> Ed25519PrivateKey:
-    return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
+def load_private(path: Path) -> bytes:
+    return path.read_bytes()
 
 
-def load_public(path: Path) -> Ed25519PublicKey:
-    return Ed25519PublicKey.from_public_bytes(path.read_bytes())
+def load_public(path: Path) -> bytes:
+    data = path.read_bytes()
+    if len(data) != pq_auth.PUBLIC_KEY_SIZE:
+        raise ValueError(f"{path.name} is not an ML-DSA-44 public key; run `docker compose down -v`")
+    return data
 
 
-# ------------------------------------------------- wire-format helpers (match src/)
-def canonical(kind: str, device_id: str, value: bytes) -> bytes:
-    encoded = device_id.encode("utf-8")
-    return b"MP1-PQC-ONBOARD-v1" + kind.encode("ascii") + len(encoded).to_bytes(2, "big") + encoded + value
-
-
-def session_key(shared_secret: bytes, device_id: str) -> bytes:
+# --------------------------------------------------------- wire-format helpers
+def session_key(shared_secret: bytes, device_id: str, challenge: str) -> bytes:
     return HKDF(
         algorithm=hashes.SHA256(), length=KEY_LENGTH, salt=None,
-        info=b"MP1-PQC-DISTRIBUTION-v1" + device_id.encode("utf-8"),
+        info=pq_auth.canonical("session", [device_id, challenge]),
     ).derive(shared_secret)
 
 
-def resync_aad(device_id: str, branch: str) -> bytes:
-    d, b = device_id.encode(), branch.encode()
-    return b"MP1-SIM-RESYNC-v1" + len(d).to_bytes(2, "big") + d + len(b).to_bytes(2, "big") + b
+def session_aad(kind: str, device_id: str, branch: str, number: int) -> bytes:
+    """Associated data for everything sent under a session key.
+
+    ``number`` is the key version (ack) or a strictly increasing counter
+    (branch update, resync), so a recorded message cannot be replayed.
+    """
+    return pq_auth.canonical("session-" + kind, [device_id, branch, number])
 
 
 # ---------------------------------------------------------------------- MQTT

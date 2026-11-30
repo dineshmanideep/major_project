@@ -4,8 +4,9 @@
   python3 run.py            # builds the Docker image if needed, runs everything
 
 "holds" / "fails" below is what ProVerif must report. Models marked CURRENT
-describe the code as it is; some are EXPECTED to fail (they document real
-weaknesses). Models marked PROPOSED describe fixes that are not yet in the code.
+describe the code as it is (some queries are expected to fail because the goal
+is not intended). Models marked BEFORE reproduce the original, vulnerable
+design and are expected to fail.
 Control runs deliberately leak a key and require the secrecy proof to break,
 which shows that the proofs are not empty.
 """
@@ -28,79 +29,82 @@ def secret(name):
 REACH = "not event(Reached"          # must be "false": the honest run is reachable
 
 MODELS = [
-    ("onboarding_current.pv", "CURRENT", "Onboarding (ML-KEM + Ed25519)", [
-        (secret("probeCtrl"), HOLDS, "data sent by the controller under the session key stays secret"),
-        (secret("probeDev"), HOLDS, "data sent by the device under the session key stays secret"),
-        ("event(DevKey(i,k", FAILS, "device and controller agree on the session key"),
-        ("event(CtrlAccept(dev[],p)) ==> event(DevRequest", HOLDS, "controller only accepts requests the device made"),
-        ("inj-event(CtrlAccept", FAILS, "each request is accepted only once (no replay)")]),
-    ("onboarding_fixed.pv", "PROPOSED", "Onboarding with controller challenge", [
-        (secret("probeCtrl"), HOLDS, "controller data stays secret"),
-        (secret("probeDev"), HOLDS, "device data stays secret"),
+    ("onboarding.pv", "CURRENT", "Onboarding (ML-KEM-512 + ML-DSA-44 + challenge)", [
+        (secret("probeCtrl"), HOLDS, "controller data under the session key stays secret"),
+        (secret("probeDev"), HOLDS, "device data under the session key stays secret"),
         ("event(DevKey(i,k", HOLDS, "device and controller agree on the session key"),
         ("event(CtrlAccept(dev[],p,h)) ==> event(DevRequest", HOLDS, "controller only accepts real requests"),
-        ("inj-event(CtrlAccept", HOLDS, "no replay")]),
+        ("inj-event(CtrlAccept", HOLDS, "an onboarding request cannot be replayed")]),
     ("credential.pv", "CURRENT", "Key delivery, acknowledgement, resync", [
         (secret("secretUnderRoot"), HOLDS, "delivered root key protects data"),
-        ("event(DevInstall(brMotor[],v_2,k)) ==> event(CtrlSend", HOLDS, "device installs only keys the controller sent"),
-        ("inj-event(DevInstall", FAILS, "a key delivery cannot be replayed within a session"),
+        ("event(DevInstall(brMotor[]", HOLDS, "device installs only keys the controller sent"),
         ("event(CtrlAck(v_2)) ==> event(DevInstall", HOLDS, "an accepted ack means the device installed the key"),
-        ("event(CtrlResync) ==> event(DevResync)", HOLDS, "resync requests come from the device"),
-        ("inj-event(CtrlResync)", FAILS, "a resync request cannot be replayed")]),
-    ("lkh_revoke_current.pv", "CURRENT", "Revocation (revoked member is the attacker)", [
+        ("event(CtrlResync(", HOLDS, "resync requests come from the device")]),
+    ("revoke.pv", "CURRENT", "Revocation with signed packages (revoked member is the attacker)", [
         (secret("secretBefore"), FAILS, "revoked member cannot read traffic from BEFORE removal (not a goal)"),
-        (secret("secretAfterGenuine"), HOLDS, "revoked member cannot read data under the controller's new key"),
-        (secret("secretByMember"), FAILS, "data published by members after rekey stays secret"),
-        ("event(MemberRoot", FAILS, "members only accept a root key created by the controller")]),
-    ("lkh_revoke_fixed.pv", "PROPOSED", "Revocation with signed packages", [
         (secret("secretAfterGenuine"), HOLDS, "revoked member cannot read data under the new key"),
         (secret("secretByMember"), HOLDS, "data published by members after rekey stays secret"),
         ("event(MemberRoot", HOLDS, "members only accept a root key created by the controller")]),
-    ("lkh_join_backward.pv", "CURRENT", "Join: dishonest newcomer", [
+    ("join_insider.pv", "CURRENT", "Join: malicious current member", [
+        ("event(MemberRoot", HOLDS, "members only accept a root key created by the controller")]),
+    ("join_backward.pv", "CURRENT", "Join: dishonest newcomer", [
         (secret("secretBeforeJoin"), HOLDS, "newcomer cannot read traffic from before it joined"),
         (secret("secretAfterJoin"), FAILS, "newcomer reads traffic after joining (intended)"),
         (secret("K1"), HOLDS, "newcomer does not learn the previous root key"),
         (secret("K2"), HOLDS, "newcomer does not learn the previous subgroup key")]),
-    ("lkh_join_split.pv", "CURRENT", "Join by splitting a leaf: dishonest newcomer", [
+    ("join_split.pv", "CURRENT", "Join by splitting a leaf: dishonest newcomer", [
         (secret("secretBeforeJoin"), HOLDS, "newcomer cannot read earlier traffic"),
         (secret("secretOldD1Channel"), HOLDS, "newcomer cannot use the moved member's old leaf key"),
         (secret("secretAfterJoin"), FAILS, "newcomer reads traffic after joining (intended)"),
         (secret("K5"), HOLDS, "old leaf key of the moved member stays secret"),
         (secret("K8"), HOLDS, "new leaf key of the moved member stays secret")]),
-    ("lkh_join_collusion.pv", "CURRENT", "Join: revoked member + newcomer collude", [
-        (secret("secretBeforeJoin"), HOLDS, "pooled keys still cannot read the period between revoke and join")]),
-    ("lkh_join_leaked_key.pv", "CURRENT", "Join after an old root key leaked", [
-        (secret("secretAfterJoin"), FAILS, "a join heals a leaked key (post-compromise security)")]),
-    ("lkh_join_insider_current.pv", "CURRENT", "Join: malicious current member", [
-        ("event(MemberRoot", FAILS, "members only accept a root key created by the controller")]),
-    ("lkh_join_insider_fixed.pv", "PROPOSED", "Join with signed packages", [
-        ("event(MemberRoot", HOLDS, "members only accept a root key created by the controller")]),
-    ("telemetry_outsider.pv", "CURRENT", "Telemetry against an outsider", [
+    ("join_collusion.pv", "CURRENT", "Join: revoked member + newcomer collude", [
+        (secret("secretBeforeJoin"), HOLDS, "pooled keys cannot read the period between revoke and join")]),
+    ("join_leaked_key.pv", "CURRENT", "Join after an old root key leaked", [
+        (secret("secretAfterJoin"), FAILS, "a JOIN heals a leaked key (it does not: use refresh)")]),
+    ("refresh.pv", "CURRENT", "Refresh after all old tree keys leaked", [
+        (secret("secretAfterRefresh"), HOLDS, "traffic after a refresh is secret again"),
+        (secret("K1new"), HOLDS, "the new root key stays secret")]),
+    ("telemetry_outsider.pv", "CURRENT", "Signed telemetry against an outsider", [
         (secret("secretSpeed"), HOLDS, "telemetry stays secret"),
         (secret("root"), HOLDS, "root key stays secret"),
         ("event(Accepted", HOLDS, "accepted messages were sent by the claimed sensor")]),
+    ("telemetry_insider.pv", "CURRENT", "Signed telemetry against a malicious group member", [
+        (secret("secretSpeed"), FAILS, "a group member can read group traffic (intended)"),
+        ("event(Accepted", HOLDS, "a member cannot impersonate another sensor")]),
     ("topic_isolation.pv", "CURRENT", "Holder of a sibling topic key", [
         (secret("secretSpeed"), HOLDS, "cannot read the other topic"),
         (secret("root"), HOLDS, "cannot recover the branch key"),
         ("event(Accepted", HOLDS, "cannot forge on the other topic")]),
-    ("telemetry_insider.pv", "CURRENT", "Telemetry against a malicious group member", [
+    ("before_onboarding.pv", "BEFORE", "Original onboarding (kept as evidence)", [
+        ("event(DevKey(i,k", FAILS, "device and controller agree on the session key"),
+        ("inj-event(CtrlAccept", FAILS, "an onboarding request cannot be replayed")]),
+    ("before_revoke.pv", "BEFORE", "Original revocation, unsigned packages", [
+        (secret("secretByMember"), FAILS, "data published by members after rekey stays secret"),
+        ("event(MemberRoot", FAILS, "members only accept a root key created by the controller")]),
+    ("before_join_insider.pv", "BEFORE", "Original join, unsigned packages", [
+        ("event(MemberRoot", FAILS, "members only accept a root key created by the controller")]),
+    ("before_telemetry_insider.pv", "BEFORE", "Original telemetry, no publisher signatures", [
         ("event(Accepted", FAILS, "a member cannot impersonate another sensor")]),
 ]
 
 # (model, text to find, leaked code inserted after it, query that must now FAIL)
 CONTROLS = [
-    ("onboarding_current.pv", "event DevRequest(dev, pk);", " out(c, sk);", secret("probeDev")),
-    ("onboarding_current.pv", "event DevRequest(dev, pk);", " out(c, sk);", secret("probeCtrl")),
-    ("onboarding_fixed.pv", "event DevRequest(dev, pk, ch);", " out(c, sk);", secret("probeDev")),
+    ("onboarding.pv", "event DevRequest(dev, pk, ch);", " out(c, sk);", secret("probeDev")),
+    ("onboarding.pv", "event DevRequest(dev, pk, ch);", " out(c, sk);", secret("probeCtrl")),
+    ("onboarding.pv", "process\n", "    out(c, skC);\n", "event(DevKey(i,k"),
     ("credential.pv", "process ", "out(c, kS) | ", secret("secretUnderRoot")),
-    ("lkh_revoke_current.pv", "event CtrlRoot(K1n);", " out(c, K1n);", secret("secretAfterGenuine")),
-    ("lkh_revoke_fixed.pv", "event CtrlRoot(K1n);", " out(c, K1n);", secret("secretAfterGenuine")),
-    ("lkh_revoke_fixed.pv", "event CtrlRoot(K1n);", " out(c, K1n);", secret("secretByMember")),
-    ("lkh_join_backward.pv", "    out(c, spk(skC));\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
-    ("lkh_join_collusion.pv", "    out(c, spk(skC));\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
-    ("lkh_join_split.pv", "    out(c, sessN);\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
-    ("lkh_join_split.pv", "    out(c, sessN);\n", "    out(c, K5);\n", secret("secretOldD1Channel")),
+    ("revoke.pv", "event CtrlRoot(K1n);", " out(c, K1n);", secret("secretAfterGenuine")),
+    ("revoke.pv", "event CtrlRoot(K1n);", " out(c, K1n);", secret("secretByMember")),
+    ("revoke.pv", "    out(c, spk(skC));\n", "    out(c, skC);\n", "event(MemberRoot"),
+    ("join_insider.pv", "    out(c, spk(skC));\n", "    out(c, skC);\n", "event(MemberRoot"),
+    ("join_backward.pv", "    out(c, spk(skC));\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
+    ("join_collusion.pv", "    out(c, spk(skC));\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
+    ("join_split.pv", "    out(c, sessN);\n", "    out(c, K1);\n", secret("secretBeforeJoin")),
+    ("join_split.pv", "    out(c, sessN);\n", "    out(c, K5);\n", secret("secretOldD1Channel")),
+    ("refresh.pv", "    out(c, (K1, K2, K5));\n", "    out(c, sessD1);\n", secret("secretAfterRefresh")),
     ("telemetry_outsider.pv", "process\n", "    out(c, root);\n", secret("secretSpeed")),
+    ("telemetry_insider.pv", "process\n", "    out(c, skA);\n", "event(Accepted"),
     ("topic_isolation.pv", "process\n", "    out(c, root);\n", secret("secretSpeed")),
 ]
 

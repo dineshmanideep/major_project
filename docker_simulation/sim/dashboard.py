@@ -346,10 +346,13 @@ class App:
         device_id, cmd = body["device_id"], body["cmd"]
         if device_id not in self.collector.devices:
             return 400, {"error": "unknown device"}
-        if cmd not in ("offline", "online", "restart"):
+        if cmd not in ("offline", "online", "restart", "attack_forge_rekey", "attack_impersonate"):
             return 400, {"error": "unknown command"}
         self.collector.control(device_id, {"cmd": cmd})
         return 200, {"sent": cmd, "device_id": device_id}
+
+    def refresh(self, body: dict[str, Any]) -> tuple[int, Any]:
+        return post_json(CONTROLLER_URL + "/refresh", {"branch": body["branch"]})
 
     def netem(self, body: dict[str, Any]) -> tuple[int, Any]:
         target = body["target"]
@@ -413,6 +416,8 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                 path = urlparse(self.path).path
                 if path == "/api/revoke":
                     self.send_json(*app.revoke(body))
+                elif path == "/api/refresh":
+                    self.send_json(*app.refresh(body))
                 elif path == "/api/join":
                     self.send_json(*app.join(body))
                 elif path == "/api/attack":

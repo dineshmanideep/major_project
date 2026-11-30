@@ -1,8 +1,8 @@
 """Authenticated ML-KEM-512 onboarding for the software-only simulation.
 
 MQTT bootstrap messages are relayed through the untrusted transport. ML-KEM
-provides the shared secret; pre-provisioned Ed25519 public keys authenticate
-both the device request and the Key Controller response.
+provides the shared secret; pre-provisioned ML-DSA-44 public keys authenticate
+both the device request and the Key Controller response (fully post-quantum).
 """
 
 from __future__ import annotations
@@ -10,21 +10,20 @@ from __future__ import annotations
 import base64
 import json
 
-from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pqcrypto.kem import ml_kem_512
 
+from src import pq_auth
 from src.mqtt_prototype import MqttTransport
 from src.simulated_key_distribution import _ack_aad, _ack_topic, SimulatedDevice
 from src.topic_keys import KEY_LENGTH
 
 
-def _canonical(kind: str, device_id: str, value: bytes) -> bytes:
-    encoded_id = device_id.encode("utf-8")
-    return b"MP1-PQC-ONBOARD-v1" + kind.encode("ascii") + len(encoded_id).to_bytes(2, "big") + encoded_id + value
+def _signed(device_id: str, value: bytes) -> list[str]:
+    return [device_id, base64.b64encode(value).decode("ascii")]
 
 
 def _session_key(shared_secret: bytes, device_id: str) -> bytes:
@@ -41,20 +40,21 @@ class OnboardingError(ValueError):
 class MlKemOnboardingClient:
     """Device-side ML-KEM request generation and authenticated response handling."""
 
-    def __init__(self, device: SimulatedDevice, controller_public_key: Ed25519PublicKey) -> None:
+    def __init__(self, device: SimulatedDevice, controller_public_key: bytes) -> None:
         self.device = device
         self._controller_public_key = controller_public_key
-        self._identity_private_key = Ed25519PrivateKey.generate()
+        self._identity_public_key, self._identity_secret_key = pq_auth.generate_keypair()
         self._kem_public_key, self._kem_secret_key = ml_kem_512.keygen()
 
     @property
-    def identity_public_key(self) -> Ed25519PublicKey:
-        return self._identity_private_key.public_key()
+    def identity_public_key(self) -> bytes:
+        return self._identity_public_key
 
     def request(self) -> bytes:
-        signature = self._identity_private_key.sign(
-            _canonical("request", self.device.device_id, self._kem_public_key)
-        )
+        signature = base64.b64decode(pq_auth.sign(
+            self._identity_secret_key, "onboard-request",
+            _signed(self.device.device_id, self._kem_public_key),
+        ))
         return json.dumps({
             "v": 1,
             "device_id": self.device.device_id,
@@ -71,13 +71,15 @@ class MlKemOnboardingClient:
                 raise OnboardingError("controller response targets another device")
             ciphertext = base64.b64decode(data["kem_ciphertext"], validate=True)
             signature = base64.b64decode(data["signature"], validate=True)
-            self._controller_public_key.verify(
-                signature, _canonical("response", self.device.device_id, ciphertext)
-            )
+            # the signature also covers our own KEM key, so a response to another request is refused
+            if not pq_auth.verify(self._controller_public_key, "onboard-response",
+                                  _signed(self.device.device_id, self._kem_public_key + ciphertext),
+                                  base64.b64encode(signature).decode("ascii")):
+                raise OnboardingError("invalid controller signature")
             self.device.distribution_key = _session_key(
                 ml_kem_512.decaps(self._kem_secret_key, ciphertext), self.device.device_id
             )
-        except (ValueError, KeyError, InvalidSignature, OnboardingError) as exc:
+        except (ValueError, KeyError, OnboardingError) as exc:
             raise OnboardingError("invalid or unauthenticated onboarding response") from exc
 
 
@@ -86,15 +88,15 @@ class MlKemOnboardingController:
 
     def __init__(self, transport: MqttTransport) -> None:
         self.transport = transport
-        self._identity_private_key = Ed25519PrivateKey.generate()
-        self._device_public_keys: dict[str, Ed25519PublicKey] = {}
+        self._identity_public_key, self._identity_secret_key = pq_auth.generate_keypair()
+        self._device_public_keys: dict[str, bytes] = {}
         self._session_keys: dict[str, bytes] = {}
         self._acknowledgements: set[tuple[str, str, int]] = set()
         self.transport.subscribe("#", self._receive_broker_message)
 
     @property
-    def identity_public_key(self) -> Ed25519PublicKey:
-        return self._identity_private_key.public_key()
+    def identity_public_key(self) -> bytes:
+        return self._identity_public_key
 
     def register_device_identity(self, client: MlKemOnboardingClient) -> None:
         self._device_public_keys[client.device.device_id] = client.identity_public_key
@@ -130,19 +132,21 @@ class MlKemOnboardingController:
             device_id = data["device_id"]
             public_key = base64.b64decode(data["kem_public_key"], validate=True)
             signature = base64.b64decode(data["signature"], validate=True)
-            self._device_public_keys[device_id].verify(signature, _canonical("request", device_id, public_key))
+            if not pq_auth.verify(self._device_public_keys[device_id], "onboard-request",
+                                  _signed(device_id, public_key), base64.b64encode(signature).decode("ascii")):
+                raise OnboardingError("invalid device signature")
             ciphertext, shared_secret = ml_kem_512.encaps(public_key)
             self._session_keys[device_id] = _session_key(shared_secret, device_id)
-            response_signature = self._identity_private_key.sign(
-                _canonical("response", device_id, ciphertext)
-            )
+            response_signature = base64.b64decode(pq_auth.sign(
+                self._identity_secret_key, "onboard-response", _signed(device_id, public_key + ciphertext)
+            ))
             return json.dumps({
                 "v": 1,
                 "device_id": device_id,
                 "kem_ciphertext": base64.b64encode(ciphertext).decode("ascii"),
                 "signature": base64.b64encode(response_signature).decode("ascii"),
             }, sort_keys=True).encode("utf-8")
-        except (ValueError, KeyError, InvalidSignature, OnboardingError) as exc:
+        except (ValueError, KeyError, OnboardingError) as exc:
             raise OnboardingError("invalid or unauthenticated onboarding request") from exc
 
     def _receive_broker_message(self, topic: str, payload: bytes) -> None:

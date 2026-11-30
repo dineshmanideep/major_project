@@ -1,0 +1,8 @@
+*
+!src
+!docker_simulation
+!c_device
+**/__pycache__
+c_device/build*
+c_device/esp32/build*
+c_device/esp32/managed_components

@@ -1,0 +1,8 @@
+build*/
+compose.c.yml
+esp32/build*/
+esp32/sdkconfig
+esp32/sdkconfig.old
+esp32/main/mp1_provision.h
+esp32/managed_components/
+esp32/dependencies.lock

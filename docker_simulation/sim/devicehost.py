@@ -13,8 +13,6 @@ import threading
 from http.server import ThreadingHTTPServer
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from sim.common import (
     PROVISION_DIR, JsonHandler, load_topology, post_json, save_identity,
 )
@@ -45,14 +43,15 @@ class Host:
                 raise ValueError(f"{device_id} already exists")
             if len(self.devices) >= MAX_DYNAMIC:
                 raise ValueError("too many added devices; reset the simulation")
-            save_identity(PROVISION_DIR / "devices", device_id, Ed25519PrivateKey.generate())
-            code, body = post_json(CONTROLLER_URL + "/join",
-                                   {"device_id": device_id, "branch": branch, "fresh": True})
-            if code != 200:
-                raise ValueError(body.get("error", "controller refused the join"))
+            save_identity(PROVISION_DIR / "devices", device_id)
             publish = None
             if role in ("publisher", "both"):
                 publish = {"branch": branch, "topic": f"{branch}/{device_id}/reading", "interval": 2}
+            code, body = post_json(CONTROLLER_URL + "/join",
+                                   {"device_id": device_id, "branch": branch, "fresh": True,
+                                    "publish_topic": publish["topic"] if publish else None})
+            if code != 200:
+                raise ValueError(body.get("error", "controller refused the join"))
             topology = {
                 "branches": {branch: [device_id]},
                 "devices": {device_id: {"publish": publish, "subscribe": role in ("subscriber", "both")}},

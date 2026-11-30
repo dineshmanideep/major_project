@@ -186,13 +186,38 @@ def main() -> None:
 
     # ---- attacks
     time.sleep(3)
-    for kind, reason in [("replay", ("replay", "stale_version")), ("tamper", ("auth_failed", "stale_version")),
-                         ("redirect", ("auth_failed", "stale_version")), ("forge", ("auth_failed", "stale_version"))]:
+    for kind, reason in [("replay", ("replay", "stale_version")), ("tamper", ("bad_signature", "stale_version")),
+                         ("redirect", ("wrong_topic", "stale_version")), ("forge", ("bad_signature", "stale_version"))]:
         before = state()["reject_reasons"]
         code, out = call("/api/attack", {"attack": kind, "topic": f"{OVEN}/temp"})
         check(f"attack {kind} is rejected", code == 200 and wait(lambda: any(
             state()["reject_reasons"].get(r, 0) > before.get(r, 0) for r in reason), 8), (out, state()["reject_reasons"]))
     check("attack counters", sum(state()["attacks"].values()) == 4, state()["attacks"])
+
+    # ---- insider attacks by legitimate members
+    roots = {b: i["key_fp"] for b, i in ctrl().items()}
+    before_bad = count("motor-01", "rekey_bad_signature")
+    call("/api/device", {"device_id": "vendor", "cmd": "attack_forge_rekey"})
+    check("insider forged rekey is rejected", wait(lambda: count("motor-01", "rekey_bad_signature") > before_bad
+          and count("gateway", "rekey_bad_signature") > 0), devs()["motor-01"]["counts"])
+    time.sleep(1)
+    check("members keep the controller's key", all(in_sync(d, b) for b, i in ctrl().items() for d in i["members"]
+          if d in devs()) and {b: i["key_fp"] for b, i in ctrl().items()} == roots)
+    before = state()["reject_reasons"].get("bad_signature", 0)
+    call("/api/device", {"device_id": "vendor", "cmd": "attack_impersonate"})
+    check("insider impersonation is rejected", wait(lambda: state()["reject_reasons"].get("bad_signature", 0) > before, 8),
+          (state()["reject_reasons"], state("vendor")["history"][-3:]))
+
+    # ---- refresh heals a leaked key
+    old_version, old_fp = ctrl()[OVEN]["key_version"], ctrl()[OVEN]["key_fp"]
+    code, out = call("/api/refresh", {"branch": OVEN})
+    check("refresh: private messages only", code == 200 and out["lkh_messages"] == 0 and out["lkh_bytes"] == 0
+          and out["private_messages"] == out["members_after"], out)
+    check("refresh reaches every member", wait(lambda: converged(OVEN, old_version + 1) and all(
+          in_sync(d, OVEN) for d in ctrl()[OVEN]["members"])) and ctrl()[OVEN]["key_fp"] != old_fp,
+          state()["rekeys"][-1:])
+    check("traffic continues after refresh", progresses("gateway"))
+    check("refresh of unknown branch refused", call("/api/refresh", {"branch": "nope"})[0] == 400)
 
     # ---- network emulation
     call("/api/netem", {"target": "oven-01", "delay_ms": 300, "loss_pct": 0})
@@ -217,6 +242,7 @@ def main() -> None:
     csv = call("/api/rekeys.csv")[1].strip().splitlines()
     check("CSV has all changes", csv[0].startswith("type,branch,device") and len(csv) - 1 >= 14, len(csv))
     code, rows = call("/api/scaling")
+    check("rekey packages carry an ML-DSA signature", rows[0]["revoke_bytes"] > 3200, rows[0])
     check("scaling curve", code == 200 and rows[-1]["n"] == 1024 and rows[-1]["lkh_revoke"] <= 19
           and rows[-1]["unicast_revoke"] == 1023, rows)
 

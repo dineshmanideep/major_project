@@ -1,0 +1,4 @@
+# Makes the simulation's broker reachable for an emulated ESP32 on this computer.
+services:
+  mosquitto:
+    ports: ["127.0.0.1:1883:1883"]

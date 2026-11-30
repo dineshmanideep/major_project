@@ -1,0 +1,28 @@
+menu "MP-1 device"
+    choice MP1_NETWORK
+        prompt "Network"
+        default MP1_NET_WIFI
+        config MP1_NET_WIFI
+            bool "Wi-Fi (real board or Wokwi)"
+        config MP1_NET_OPENETH
+            bool "Emulated Ethernet (QEMU)"
+    endchoice
+    config MP1_WIFI_SSID
+        string "Wi-Fi name"
+        default "Wokwi-GUEST"
+    config MP1_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+    config MP1_BROKER_URI
+        string "MQTT broker"
+        default "mqtt://host.wokwi.internal:1883"
+    config MP1_NTP_SERVER
+        string "NTP server (used for timestamps)"
+        default "pool.ntp.org"
+    config MP1_BENCHMARK
+        bool "Time the post-quantum operations at start-up"
+        default y
+    config MP1_BOARD_IO
+        bool "LEDs, button and I2C character display"
+        default y
+endmenu

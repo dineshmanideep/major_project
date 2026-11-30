@@ -1,30 +1,35 @@
-(* Malicious group member impersonating another sensor (known limitation) *)
+(* Malicious group member (group key AND its own signing key) tries to speak as sensor A *)
 free sensorA: bitstring.
 free root: key [private].
+free skA: skey [private].        (* sensor A's ML-DSA signing key *)
+free skM: skey [private].        (* another member's signing key *)
 free secretSpeed: bitstring [private].
 
 event Sent(bitstring, bitstring, bitstring, bitstring).
 event Accepted(bitstring, bitstring, bitstring, bitstring).
 event Reached().
 
-query s: bitstring, q: bitstring, m: bitstring; event(Accepted(s, tSpeed, q, m)) ==> event(Sent(s, tSpeed, q, m)).
+query attacker(secretSpeed).
+query attacker(root).
+query q: bitstring, m: bitstring; event(Accepted(sensorA, tSpeed, q, m)) ==> event(Sent(sensorA, tSpeed, q, m)).
 query event(Reached()).
 
-let Publisher =
-    new m: bitstring; new n: bitstring; new seq: bitstring;
-    event Sent(sensorA, tSpeed, seq, m);
-    out(c, (sensorA, vOne, seq, n, aead(m, kdf(root, tSpeed), n, (tSpeed, sensorA, vOne, seq)))).
-
-let SecretPublisher =
+let Send(m: bitstring) =
     new n: bitstring; new seq: bitstring;
-    event Sent(sensorA, tSpeed, seq, secretSpeed);
-    out(c, (sensorA, vOne, seq, n, aead(secretSpeed, kdf(root, tSpeed), n, (tSpeed, sensorA, vOne, seq)))).
+    let e = aead(m, kdf(root, tSpeed), n, (tSpeed, sensorA, vOne, seq)) in
+    event Sent(sensorA, tSpeed, seq, m);
+    out(c, (vOne, seq, n, e, sign((tMSG, tSpeed, sensorA, vOne, seq, n, e), skA))).
 
-let Subscriber =
-    in(c, (sender: bitstring, v: bitstring, seq: bitstring, n: bitstring, e: bitstring));
-    let m = adec(e, kdf(root, tSpeed), n, (tSpeed, sender, v, seq)) in
-    event Accepted(sender, tSpeed, seq, m); event Reached().
+let Publisher = new m: bitstring; Send(m).
+
+(* the subscriber takes sensor A's verification key from the controller's directory *)
+let Subscriber(pkA: pkey) =
+    in(c, (v: bitstring, seq: bitstring, n: bitstring, e: bitstring, sg: bitstring));
+    if verify(sg, pkA, (tMSG, tSpeed, sensorA, v, seq, n, e)) then
+    let m = adec(e, kdf(root, tSpeed), n, (tSpeed, sensorA, v, seq)) in
+    event Accepted(sensorA, tSpeed, seq, m); event Reached().
 
 process
-    out(c, root);
-    ( !Publisher | SecretPublisher | !Subscriber )
+    out(c, (spk(skA), spk(skM)));
+    out(c, (root, skM));
+    ( !Publisher | Send(secretSpeed) | !Subscriber(spk(skA)) )
