@@ -364,8 +364,10 @@ class LkhClient:
                     except (InvalidTag, ValueError):
                         pass
 
-        if not updated_nodes:
-            raise LkhError(f"client {self.device_id} could not decrypt any key in the LKH rekey package")
+        # Every genuine revoke or join replaces the root (node 1). Advancing the
+        # version without a new root would make the client ignore the real package.
+        if 1 not in updated_nodes:
+            raise LkhError(f"client {self.device_id} could not decrypt a new root key from the LKH rekey package")
 
         self.path_keys = current_keys
         self.key_version = expected_version

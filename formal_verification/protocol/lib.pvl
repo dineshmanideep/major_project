@@ -1,0 +1,44 @@
+(* Shared cryptographic model. Symbolic (Dolev-Yao): the network and the broker
+   are the attacker, who can read, drop, replay and inject anything. *)
+free c: channel.
+
+type key.
+type skey.
+type pkey.
+type kemsk.
+type kempk.
+
+(* AES-256-GCM: aead(plaintext, key, nonce, associated data) *)
+fun aead(bitstring, key, bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: key, n: bitstring, a: bitstring;
+    adec(aead(m, k, n, a), k, n, a) = m.
+(* nonce and associated data travel in clear on the wire: always public *)
+reduc forall m: bitstring, k: key, n: bitstring, a: bitstring; nonceof(aead(m, k, n, a)) = n.
+reduc forall m: bitstring, k: key, n: bitstring, a: bitstring; aadof(aead(m, k, n, a)) = a.
+
+(* keys travelling inside ciphertexts *)
+fun k2b(key): bitstring [data, typeConverter].
+
+(* HMAC/HKDF: one-way, no inverse *)
+fun kdf(key, bitstring): key.
+fun skdf(key, bitstring): key.
+
+(* Ed25519 *)
+fun spk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, s: skey; verify(sign(m, s), spk(s), m) = true.
+
+(* ML-KEM-512 with implicit rejection: decapsulation with the wrong key does
+   not fail, it returns an unrelated secret (FIPS 203). *)
+fun kpk(kemsk): kempk.
+fun encct(kempk, bitstring): bitstring.
+fun encss(kempk, bitstring): key.
+fun junk(bitstring, kemsk): key.
+fun decaps(bitstring, kemsk): key
+reduc forall sk: kemsk, r: bitstring; decaps(encct(kpk(sk), r), sk) = encss(kpk(sk), r)
+otherwise forall ct: bitstring, sk: kemsk; decaps(ct, sk) = junk(ct, sk).
+
+(* domain-separation labels *)
+free tREQ, tRESP, tUPDATE, tACK, tRESYNC, tPKG, tMSG: bitstring.
+free brMotor, tSpeed, tVib, vOne, vTwo, vThree: bitstring.
+free n1, n2, n3, n4, n5, n6, n8, n9: bitstring.   (* LKH node ids *)

@@ -122,6 +122,19 @@ class LkhTreeTests(unittest.TestCase):
         parsed = parse_rekey_package(serialized)
         self.assertEqual(parsed, pkg)
 
+    def test_lkh_package_without_new_root_is_rejected(self):
+        tree = LkhTree(BRANCH, [f"m{i}" for i in range(8)])
+        clients = {m: LkhClient(m, BRANCH, tree.get_path_keys(m)) for m in tree.members}
+        _, package = tree.revoke_member("m0")
+        client = clients["m1"]
+        before = dict(client.path_keys)
+        partial = [item for item in package if item["target_node_id"] != 1]
+        with self.assertRaises(LkhError):
+            client.process_rekey_package(partial, tree.key_version)
+        self.assertEqual((client.key_version, client.path_keys), (1, before))
+        # the genuine package still applies afterwards
+        self.assertEqual(client.process_rekey_package(package, tree.key_version), tree.get_root_key())
+
     def _check_join(self, tree, clients, newcomer):
         old_root = tree.get_root_key()
         new_root, pkg, displaced = tree.add_member(newcomer)

@@ -1,5 +1,10 @@
 # Formal Security Verification using ProVerif
 
+> **Correction (29 Nov 2026):** the ProVerif results claimed below are **not valid**. `mp1_protocol.pv` does not
+> compile in ProVerif 2.05 (type errors), so these properties were never verified by the tool.
+> Use the working models and real results in [protocol/README.md](protocol/README.md).
+
+
 > **Applied Pi-Calculus Model under the Dolev-Yao Adversary**  
 > **Course / Degree:** B.Tech Information Technology (Major Project, IT449)  
 > **Institution:** National Institute of Technology Karnataka (NITK), Surathkal  

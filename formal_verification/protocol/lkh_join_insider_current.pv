@@ -1,0 +1,35 @@
+(* A malicious CURRENT member (knows K1) forges a join package, as implemented *)
+(* d0 was revoked earlier, leaving leaf n4 empty. Newcomer N takes it: keys
+   n2 and n1 are replaced, each new key encrypted under its own old key. *)
+free skC: skey [private].
+free K1, K2, K3, K5, K6: key [private].       (* keys current just before the join *)
+free K1j, K2j, Kn: key [private].             (* keys after the join; Kn = newcomer leaf *)
+free K5j, K8: key [private].                  (* split join only *)
+free secretBeforeJoin, secretAfterJoin: bitstring [private].
+
+event CtrlRoot(key).
+event MemberRoot(key).
+event Reached().
+
+query r: key; event(MemberRoot(r)) ==> event(CtrlRoot(r)).
+query event(Reached()).
+
+let Controller =
+    event CtrlRoot(K1j);
+    new a: bitstring; new b: bitstring;
+    out(c, (aead(k2b(K2j), K2, a, (tPKG, brMotor, n2, n2, vThree)), a));
+    out(c, (aead(k2b(K1j), K1, b, (tPKG, brMotor, n1, n1, vThree)), b));
+    new nt: bitstring; out(c, aead(secretAfterJoin, kdf(K1j, tSpeed), nt, tMSG)).
+
+(* an existing member, as implemented: accepts any entry for the root that one
+   of its held keys opens *)
+let Member =
+    in(c, (e: bitstring, nn: bitstring));
+    let k2b(r) = adec(e, K1, nn, (tPKG, brMotor, n1, n1, vThree)) in
+    event MemberRoot(r); event Reached().
+
+process
+    out(c, spk(skC));
+    new n0: bitstring; out(c, (n0, aead(secretBeforeJoin, kdf(K1, tSpeed), n0, tMSG)));
+    out(c, K1);
+    ( Controller | !Member )

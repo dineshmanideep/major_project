@@ -1,0 +1,34 @@
+(* Split join. Leaf n5 (d1) becomes internal with children n8 (d1, moved) and
+   n9 (newcomer N). N and d1 get their paths privately; others use the broadcast. *)
+free K1, K2, K5: key [private].                       (* before: K5 was d1's own leaf key *)
+free K1j, K2j, K5j, K8, K9: key [private].
+free sessN, sessD1: key [private].
+free secretBeforeJoin, secretAfterJoin, secretOldD1Channel: bitstring [private].
+event Reached().
+
+query attacker(secretBeforeJoin).
+query attacker(secretOldD1Channel).
+query attacker(secretAfterJoin).
+query attacker(K5).
+query attacker(K8).
+query event(Reached()).
+
+let Controller =
+    new a: bitstring; new b: bitstring; new x: bitstring; new y: bitstring;
+    out(c, (x, aead((k2b(K9), k2b(K5j), k2b(K2j), k2b(K1j)), sessN, x, tUPDATE)));
+    out(c, (y, aead((k2b(K8), k2b(K5j), k2b(K2j), k2b(K1j)), sessD1, y, tUPDATE)));
+    out(c, (a, aead(k2b(K2j), K2, a, (tPKG, brMotor, n2, n2, vThree))));
+    out(c, (b, aead(k2b(K1j), K1, b, (tPKG, brMotor, n1, n1, vThree))));
+    new nt: bitstring; out(c, aead(secretAfterJoin, kdf(K1j, tSpeed), nt, tMSG)).
+
+let D1 =
+    in(c, (y: bitstring, m: bitstring));
+    let (k2b(k8: key), k2b(k5: key), k2b(k2: key), k2b(k1: key)) = adec(m, sessD1, y, tUPDATE) in
+    event Reached().
+
+process
+    new n0: bitstring; out(c, (n0, aead(secretBeforeJoin, kdf(K1, tSpeed), n0, tMSG)));
+    new n1': bitstring; out(c, (n1', aead(secretOldD1Channel, K5, n1', tMSG)));
+    (* dishonest newcomer: hands over its session key and so all it receives *)
+    out(c, sessN);
+    ( Controller | D1 )

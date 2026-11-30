@@ -1,0 +1,94 @@
+(* Revocation of d0 with PROPOSED controller-signed packages *)
+(* Tree:        n1
+               /    \
+             n2      n3
+            /  \    /  \
+          n4   n5  n6   n7        n4=d0  n5=d1  n6=d2  n7=d3            *)
+free skC: skey [private].
+free K1, K2, K3, K4, K5, K6: key [private].
+free secretBefore, secretAfterGenuine, secretByMember: bitstring [private].
+
+event CtrlRoot(key).
+event MemberRoot(key).
+event Reached().
+
+query attacker(secretBefore).
+query attacker(secretAfterGenuine).
+query attacker(secretByMember).
+query r: key; event(MemberRoot(r)) ==> event(CtrlRoot(r)).
+query event(Reached()).
+
+(* a member that has accepted root r publishes telemetry under it *)
+let Accept(r: key) =
+    event MemberRoot(r);
+    ( new nt: bitstring; out(c, aead(secretByMember, kdf(r, tSpeed), nt, tMSG)) ) .
+
+let Controller =
+    new K1n: key; new K2n: key;
+    event CtrlRoot(K1n);
+    new a: bitstring; new b: bitstring; new d: bitstring;
+    let blob = (aead(k2b(K2n), K5, a, (tPKG, brMotor, n2, n5, vTwo)),
+                aead(k2b(K1n), K3, b, (tPKG, brMotor, n1, n3, vTwo)),
+                aead(k2b(K1n), K2n, d, (tPKG, brMotor, n1, n2, vTwo))) in
+    out(c, (blob, sign((tPKG, brMotor, vTwo, blob), skC), a));
+    out(c, (blob, sign((tPKG, brMotor, vTwo, blob), skC), b));
+    out(c, (blob, sign((tPKG, brMotor, vTwo, blob), skC), d));
+    new nt: bitstring; out(c, aead(secretAfterGenuine, kdf(K1n, tSpeed), nt, tMSG)).
+
+let d1_chain =
+    in(c, (blob: bitstring, sg: bitstring, a: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(k2new) = adec(e1, K5, a, (tPKG, brMotor, n2, n5, vTwo)) in
+    in(c, (=blob, sg': bitstring, d: bitstring));
+    let k2b(r) = adec(e3, k2new, d, (tPKG, brMotor, n1, n2, vTwo)) in
+    event Reached(); Accept(r).
+
+let d1_via_n1 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e3, K1, nn, (tPKG, brMotor, n1, n1, vTwo)) in
+    Accept(r).
+
+let d1_via_n2 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e3, K2, nn, (tPKG, brMotor, n1, n2, vTwo)) in
+    Accept(r).
+
+let d1_via_n5 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e3, K5, nn, (tPKG, brMotor, n1, n5, vTwo)) in
+    Accept(r).
+
+let d2_via_n1 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e3, K1, nn, (tPKG, brMotor, n1, n1, vTwo)) in
+    Accept(r).
+
+let d2_via_n3 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e2, K3, nn, (tPKG, brMotor, n1, n3, vTwo)) in
+    Accept(r).
+
+let d2_via_n6 =
+    in(c, (blob: bitstring, sg: bitstring, nn: bitstring));
+    if verify(sg, spk(skC), (tPKG, brMotor, vTwo, blob)) then
+    let (e1: bitstring, e2: bitstring, e3: bitstring) = blob in
+    let k2b(r) = adec(e3, K6, nn, (tPKG, brMotor, n1, n6, vTwo)) in
+    Accept(r).
+
+process
+    out(c, spk(skC));
+    (* the broker saw this before the revocation *)
+    new n0: bitstring; out(c, (n0, aead(secretBefore, kdf(K1, tSpeed), n0, tMSG)));
+    out(c, (K4, K2, K1));   (* the revoked device d0 hands everything it knew to the attacker *)
+    ( Controller | d1_chain | d1_via_n1 | d1_via_n2 | d1_via_n5 | d2_via_n1 | d2_via_n3 | d2_via_n6 )

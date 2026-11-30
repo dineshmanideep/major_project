@@ -1,0 +1,32 @@
+(* A holder of ONE sibling topic key learns nothing about another topic *)
+free sensorA: bitstring.
+free root: key [private].
+free secretSpeed: bitstring [private].
+
+event Sent(bitstring, bitstring, bitstring, bitstring).
+event Accepted(bitstring, bitstring, bitstring, bitstring).
+event Reached().
+
+query attacker(secretSpeed).
+query attacker(root).
+query s: bitstring, q: bitstring, m: bitstring; event(Accepted(s, tSpeed, q, m)) ==> event(Sent(s, tSpeed, q, m)).
+query event(Reached()).
+
+let Publisher =
+    new m: bitstring; new n: bitstring; new seq: bitstring;
+    event Sent(sensorA, tSpeed, seq, m);
+    out(c, (sensorA, vOne, seq, n, aead(m, kdf(root, tSpeed), n, (tSpeed, sensorA, vOne, seq)))).
+
+let SecretPublisher =
+    new n: bitstring; new seq: bitstring;
+    event Sent(sensorA, tSpeed, seq, secretSpeed);
+    out(c, (sensorA, vOne, seq, n, aead(secretSpeed, kdf(root, tSpeed), n, (tSpeed, sensorA, vOne, seq)))).
+
+let Subscriber =
+    in(c, (sender: bitstring, v: bitstring, seq: bitstring, n: bitstring, e: bitstring));
+    let m = adec(e, kdf(root, tSpeed), n, (tSpeed, sender, v, seq)) in
+    event Accepted(sender, tSpeed, seq, m); event Reached().
+
+process
+    out(c, kdf(root, tVib));
+    ( !Publisher | SecretPublisher | !Subscriber )

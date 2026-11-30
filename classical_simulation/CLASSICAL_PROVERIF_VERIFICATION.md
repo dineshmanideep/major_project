@@ -1,5 +1,10 @@
 # Formal Security Verification of the Classical Baseline Architecture using ProVerif
 
+> **Correction (29 Nov 2026):** the ProVerif results claimed below are **not valid**. `classical_protocol.pv` does not
+> compile in ProVerif 2.05 (type errors), so these properties were never verified by the tool.
+> Use the working models and real results in [../formal_verification/protocol/README.md](../formal_verification/protocol/README.md).
+
+
 > **Applied Pi-Calculus Model under the Active Dolev-Yao Adversary**  
 > **Course / Degree:** Bachelor of Technology in Information Technology (Major Project, IT449)  
 > **Institution:** National Institute of Technology Karnataka (NITK), Surathkal  
