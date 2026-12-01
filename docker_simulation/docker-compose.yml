@@ -71,6 +71,7 @@ services:
     volumes:
       - ./topology.json:/config/topology.json:ro
       - keys-dashboard:/provision:ro
+      - ./mosquitto/mosquitto.conf:/config/mosquitto.conf:ro
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     depends_on:

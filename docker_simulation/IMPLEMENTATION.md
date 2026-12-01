@@ -119,6 +119,8 @@ device benchmarks.
 | Flooding onboarding to block a device | the hello is signed and strictly increasing, so only the device can request challenges |
 | Floods and oversized messages | per-type size and rate caps before any cryptography, per-device caps after authentication (`sim/limits.py`) |
 | API abuse and token guessing | request, connection and failed-login limits, 10 s socket timeout |
+| Oversized messages and connection floods at the broker | size, queue and connection limits in `mosquitto.conf` |
+| Seeing and testing the limits | *Rate limits* web tab; changes need the operator login, stay within safe ranges and are undone by reset. Switching limits off is a demonstration feature that a deployment should not have |
 | Replacing a provisioned identity | refused by the controller |
 | A device's messages relayed to a controller it did not mean | signed hello and request name the controller (hash of its public key); found with Scyther |
 | Container escape helpers | all capabilities dropped (NET_ADMIN only where delay/loss is used), no-new-privileges |

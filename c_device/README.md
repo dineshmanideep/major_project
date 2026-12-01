@@ -26,7 +26,7 @@ cd c_device
 ```
 Dashboard login link: `docker compose exec dashboard python -m sim.token` (from `docker_simulation/`).
 All buttons work for C devices (revoke, add, refresh, offline, restart,
-insider attacks, delay/loss). Devices added from the web page still run in Python.
+insider attacks, "send too often", delay/loss). Devices added from the web page still run in Python.
 For a larger topology, generate it with `--swarm-size 1`, then `./run_sim.sh --all`.
 
 Measure: `python3 measure.py` (while the simulation runs).

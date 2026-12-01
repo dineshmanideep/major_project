@@ -30,7 +30,8 @@ from paho.mqtt.client import topic_matches_sub  # noqa: E402
 
 import generate  # noqa: E402
 from sim import common, limits, provision  # noqa: E402
-from sim.controller import Controller  # noqa: E402
+from sim.attacker import FLOOD_KINDS, forged_message  # noqa: E402
+from sim.controller import Controller, make_handler  # noqa: E402
 from sim.device import Device  # noqa: E402
 from src import pq_auth  # noqa: E402
 from src.lkh_tree import _lkh_aad  # noqa: E402
@@ -390,6 +391,94 @@ class SecurityTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_limits_can_be_changed_switched_off_and_restored(self):
+        clock = [0.0]
+        self.controller.limits = limits.ControllerLimits(clock=lambda: clock[0])
+        hello = lambda size=10: self.send("_bootstrap/vendor/onboarding-hello", b"x" * size)
+        self.controller.set_limits({"messages": {"messages": {"onboarding-hello": {"total_burst": 2}}}})
+        for _ in range(5):
+            hello()
+        counters = lambda: self.controller.limit_state()["messages"]["counters"]["onboarding-hello"]
+        self.assertEqual((counters()["received"], counters()["total_rate"]), (5, 3))
+        self.controller.set_limits({"messages": {"enabled": False}})
+        for _ in range(5):
+            hello(100_000)
+        self.assertEqual((counters()["received"], counters()["too_large"], counters()["total_rate"]), (10, 0, 3))
+        self.controller.set_limits({"restore": True, "reset_counters": True})
+        state = self.controller.limit_state()["messages"]
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["settings"], state["defaults"])
+        self.assertEqual(sum(counters().values()), 0)
+        self.bus.pump()
+        self.assertEqual(self.bus.seen("limits_changed")[-1]["message_limits"], True)
+
+    def test_unsafe_limit_values_are_refused_and_change_nothing(self):
+        before = self.controller.limit_state()
+        good = {"total_rate": 7}
+        for bad in ({"size": 1}, {"total_rate": 0}, {"total_rate": float("nan")}, {"total_rate": float("inf")},
+                    {"device_burst": "5"}, {"device_burst": True}, {"surprise": 1}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.controller.set_limits({"messages": {"messages": {"resync-request": good, "branch-key-ack": bad}}})
+        for body in ({}, [], {"nonsense": 1}, {"messages": {"messages": {"unknown": good}}},
+                     {"messages": {"enabled": "no"}}, {"api": {"rate": 100}}):   # no API server in this test
+            with self.assertRaises(ValueError, msg=str(body)):
+                self.controller.set_limits(body)
+        self.assertEqual(self.controller.limit_state(), before)
+
+    def test_reset_restores_the_default_limits(self):
+        self.controller.set_limits({"messages": {"enabled": False, "messages": {"resync-request": {"size": 300}}}})
+        self.controller.reset()
+        state = self.controller.limit_state()["messages"]
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["settings"], state["defaults"])
+
+    def test_a_device_that_spams_is_limited(self):
+        challenges = len(self.bus.recorded("vendor/resync-request"))
+        self.send(*control("vendor", {"cmd": "spam"}))
+        self.assertEqual(len(self.bus.recorded("vendor/resync-request")) - challenges, 40)
+        self.assertGreaterEqual(self.controller.limits.by_kind["resync-request"]["device_rate"], 25)
+        self.controller.refresh(MOTOR)
+        self.bus.pump()
+        self.assertIn(("vendor", MOTOR, 2), self.controller.acks)
+
+    def test_api_limits_can_be_changed_by_the_operator_even_when_exhausted(self):
+        controller = self.controller
+
+        class Handler(common.JsonHandler):
+            def unlimited(handler):  # noqa: N805
+                return handler.path == "/limits" and handler.has_token(controller.api_token)
+
+        real = make_handler(controller)
+        server = common.LimitedServer(("127.0.0.1", 0), real, rate=5, burst=20)
+        controller.server = server
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            token = controller.api_token
+            codes = [common.post_json(url + "/state", None, token=token)[0] for _ in range(30)]
+            self.assertEqual(codes[-1], 429)
+            self.assertEqual(common.post_json(url + "/limits", {"restore": True})[0], 429)   # no token: limited
+            code, out = common.post_json(url + "/limits", {"api": {"enabled": False}}, token=token)
+            self.assertEqual((code, out["api"]["enabled"]), (200, False))
+            self.assertEqual({common.post_json(url + "/state", None, token=token)[0] for _ in range(40)}, {200})
+            self.assertEqual(common.post_json(url + "/limits", {"api": {"rate": 1}}, token=token)[0], 400)
+            counters = common.post_json(url + "/limits", None, token=token)[1]["api"]["counters"]
+            self.assertGreater(counters["too_many_requests"], 0)
+        finally:
+            controller.server = None
+            server.shutdown()
+            server.server_close()
+
+    def test_flood_messages_look_real_but_never_verify(self):
+        for kind in FLOOD_KINDS:
+            self.assertLessEqual(len(forged_message(kind)), limits.MESSAGE_LIMITS[kind][0], kind)
+        onboarded = len(self.bus.seen("onboarded"))
+        for kind in FLOOD_KINDS:
+            self.send(f"_bootstrap/vendor/{kind}", forged_message(kind))
+        self.assertEqual(len(self.bus.seen("onboarded")), onboarded)
+        self.assertFalse(self.bus.seen("controller_error"))
+        self.assertEqual(sum(self.controller.limits.dropped.values()), 0)
 
     def test_only_fresh_operator_commands_are_obeyed(self):
         gateway = self.dev["gateway"]

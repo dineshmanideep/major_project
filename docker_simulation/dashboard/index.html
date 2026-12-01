@@ -53,6 +53,8 @@
   svg .wrapline { fill:none; stroke:var(--vio); stroke-width:2; stroke-dasharray:5 3; }
   .legend { display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:var(--mute); } .legend i { display:inline-block; width:11px; height:11px; border-radius:50%; border:3px solid; margin-right:4px; vertical-align:-1px; }
   canvas { width:100%; height:240px; display:block; } canvas#flow { height:420px; }
+  table.edit input { width:92px; padding:2px 6px; } table.edit input.dirty { border-color:var(--warn); }
+  .note { font-size:13px; color:var(--mute); margin:6px 0; } td.num { text-align:right; font-variant-numeric:tabular-nums; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -68,6 +70,7 @@
     <button data-tab="overview" class="on">Overview</button><button data-tab="tree">Key tree</button>
     <button data-tab="devices">Devices</button><button data-tab="messages">Messages</button>
     <button data-tab="charts">Charts &amp; experiments</button><button data-tab="network">Network &amp; attacks</button>
+    <button data-tab="limits">Rate limits</button>
   </nav>
 </header>
 <main>
@@ -194,6 +197,59 @@
       </div>
     </div>
   </section>
+
+  <section id="tab-limits" hidden>
+    <div class="card">
+      <h2>Demonstration controls</h2>
+      <div class="note">Changing or switching off limits weakens the system; it is here to show their effect. Only a logged-in operator can do it. <b>Reset simulation</b> restores every default and clears the counts.</div>
+      <div class="row"><button data-act="limRestore">Restore default limits</button><button data-act="limCounters">Clear counts</button></div>
+    </div>
+    <div class="card">
+      <div class="row"><h2>Controller message limits</h2><label><input type="checkbox" id="msgOn"> enabled</label><span id="msgState"></span></div>
+      <div id="msgForm" class="mut">Loading…</div>
+      <div class="row" style="margin-top:8px"><button class="primary" data-act="msgApply">Apply message limits</button></div>
+      <div class="note"><b>Size</b> and the <b>shared cap</b> (all senders together, per message type) are checked before any cryptography. The <b>device cap</b> is charged only after a sender is authenticated, so forged messages cannot use it up. Rates are messages per second; burst is how many may arrive at once.</div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>Attack the controller</h2>
+        <div class="row">Forged <select id="floodMsg"><option value="onboarding-hello">onboarding hellos</option><option value="onboarding-request">onboarding requests</option><option value="resync-request">resync requests</option><option value="branch-key-ack">acknowledgements</option></select>
+          count <input type="number" id="floodCount" value="5000" min="1" max="50000" step="1000"> in the name of <select id="floodDevice"></select></div>
+        <div class="row"><button class="danger" data-flood="flood">Flood controller</button><button data-flood="controller_oversized">Oversized messages</button></div>
+        <div class="row"><button data-flood="token_guess">Guess API tokens</button><button data-flood="api_burst">Burst the API</button></div>
+        <div class="row">Real device <select id="spamDevice"></select><button data-act="spam" title="A genuine device sends 40 authenticated requests at once">Send too often</button></div>
+        <h3>Results</h3><div id="atkResults"></div>
+      </div>
+      <div class="card">
+        <h2>Do real members still get keys?</h2>
+        <div class="row">Action <select id="testAction"><option value="refresh">refresh a branch's keys</option><option value="restart">restart a device (it must onboard again)</option></select>
+          <select id="testBranch"></select><select id="testDevice" hidden></select></div>
+        <div class="row">while flooding <input type="number" id="testCount" value="20000" min="0" max="50000" step="5000"> forged <select id="testMsg"><option value="onboarding-hello">onboarding hellos</option><option value="onboarding-request">onboarding requests</option><option value="resync-request">resync requests</option><option value="branch-key-ack">acknowledgements</option></select></div>
+        <div class="row"><button class="primary" data-act="testRun">Run test</button><span class="mut" id="testState"></span></div>
+        <div class="note">Use 0 for a baseline, then compare with limits on and off. For a restart, the forged messages carry that device's name. A flood of hellos or onboarding requests can use up the shared cap and delay a real device until the flood ends.</div>
+        <div id="testResults"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><h2>Controller traffic per second, last 90 s</h2><button data-png="cLim">Save PNG</button></div><canvas id="cLim"></canvas>
+    </div>
+    <div class="card">
+      <h2>Web API limits</h2>
+      <div class="note">Per client address. Wrong logins are blocked after the burst; a correct token is never blocked by that. The dashboard has a minimum so this page stays usable.</div>
+      <div class="grid" id="apiForms"></div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>Broker limits</h2>
+        <div id="brokerLimits"></div>
+        <div class="note">Read from <code>mosquitto.conf</code>; changing them needs a broker restart. Mosquitto has no per-client message rate limit and this broker accepts anonymous clients.</div>
+        <div class="row"><button data-flood="broker_oversized">Oversized message to broker</button></div>
+        <div class="row"><button data-flood="broker_connections">Open many connections</button> count <input type="number" id="connCount" value="400" min="1" max="1000" step="50"></div>
+        <div class="note">While the connection slots are full, any client that tries to reconnect is refused too.</div>
+      </div>
+      <div class="card"><h2>Broker statistics</h2><div id="brokerStats"></div><canvas id="cBroker"></canvas></div>
+    </div>
+  </section>
 </main>
 <div id="toast" hidden></div>
 
@@ -208,6 +264,7 @@ const css = name => getComputedStyle(document.documentElement).getPropertyValue(
 let S = null, C = null;                    // dashboard state, controller state
 let tab = "overview", selDevice = null, selNode = null, selOp = "live", step = 1, opData = null, playTimer = null;
 let events = [], since = 0, runId = null, particles = [], scaling = null, attackerState = null, ticks = 0;
+let limits = null;
 
 // ---------------------------------------------------------------- helpers
 const cache = new Map();
@@ -267,6 +324,8 @@ function describe(e) {
   const who = e.source, dev = e.device;
   switch (e.kind) {
     case "rate_limited": return `Controller is dropping ${e.message} messages${dev ? " from " + dev : ""}: ${e.reason} (${e.dropped_total} dropped so far).`;
+    case "limits_changed": return `Controller limits changed: message limits ${e.message_limits ? "on" : "OFF"}, API limits ${e.api_limits ? "on" : "OFF"}.`;
+    case "attack_result": return `Attacker: ${e.result}.`;
     case "control_rejected": return `${who} ignored a command: ${e.reason}.`;
     case "rekey_bad_signature": return `${who} rejected a rekey message on ${e.branch}: ${e.error}.`;
     case "insider_attack": return `${who} (insider) attempted to ${e.attack} on ${e.branch}.`;
@@ -300,7 +359,7 @@ function renderHeader() {
   const lat = S.e2e_latency_ms, t = S.totals;
   set("kpi", [["devices", S.devices.length], ["published", t.published], ["decrypted", t.decrypt_ok], ["rejected", t.decrypt_reject],
     ["ms median latency", fmt(lat.p50)], ["ms p95", fmt(lat.p95)], ["forged events dropped", S.forged_events], ["messages rate-limited", C && C.dropped ? Object.values(C.dropped).reduce((a, b) => a + b, 0) : 0]].map(([k, v]) => `<div><b>${v}</b><span>${k}</span></div>`).join(""));
-  const notable = ["rate_limited","control_rejected","rekey_bad_signature","insider_attack","insider_attack_skipped","rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
+  const notable = ["rate_limited","limits_changed","attack_result","control_rejected","rekey_bad_signature","insider_attack","insider_attack_skipped","rekey_broadcast","rekey_failed","resync_denied","resync_served","attack","went_offline","back_online","restarted","netem_applied","netem_failed","onboard_rejected","controller_error","device_error","credential_rejected"];
   const seen = new Set(), lines = [];
   for (let i = events.length - 1; i >= 0 && lines.length < 3; i--) {
     const e = events[i]; if (!notable.includes(e.kind)) continue;
@@ -334,7 +393,7 @@ function renderOverview() {
     if (kind === "" && (quiet.includes(e.kind) || e.kind === "decrypt_reject")) continue;
     if (kind === "rekey" && !keyKinds.includes(e.kind)) continue;
     if (kind === "reject" && e.kind !== "decrypt_reject") continue;
-    if (kind === "attack" && e.kind !== "attack") continue;
+    if (kind === "attack" && !["attack", "attack_result"].includes(e.kind)) continue;
     const line = `${clock(e.ts)}  ${e.source.padEnd(12)} ${describe(e)}`;
     if (!q || line.toLowerCase().includes(q)) rows.push(line);
   }
@@ -602,11 +661,93 @@ function renderNetwork() {
   set("netState", `<h3>Active settings</h3>${changed.length ? `<table>${changed.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="wrap">${esc(v)}</td></tr>`).join("")}</table>` : '<div class="mut">none</div>'}`);
 }
 
+// ---------------------------------------------------------------- rate limits
+const MSG_FIELDS = [["size","max bytes"],["total_rate","shared /s"],["total_burst","shared burst"],["device_rate","device /s"],["device_burst","device burst"]];
+const API_FIELDS = [["rate","requests /s"],["burst","request burst"],["failures_per_minute","wrong logins /min"],["failure_burst","wrong-login burst"]];
+const API_COUNTS = [["requests","requests"],["too_many_requests","refused: too many (429)"],["bad_logins","wrong logins"],["bad_logins_blocked","wrong logins blocked (429)"],["connections_refused","connections dropped"]];
+const BROKER_LABELS = {message_size_limit:"largest message (bytes)", max_packet_size:"largest packet (bytes; the sender is disconnected)", max_connections:"connections", max_inflight_messages:"unacknowledged messages per client", max_queued_messages:"queued messages per client", max_queued_bytes:"queued bytes per client"};
+const BROKER_STATS = [["clients/connected","clients connected"],["clients/maximum","most clients at once"],["messages/received","messages received"],["messages/sent","messages sent"],["publish/messages/dropped","publishes dropped (full queues)"],["bytes/received","bytes received"],["heap/current","memory used (bytes)"],["uptime","uptime"]];
+const dirty = new Set();                    // inputs the operator is editing: never overwritten
+function formValue(id, value) { const el = $(id); if (el && !dirty.has(id) && document.activeElement !== el) { if (el.type === "checkbox") el.checked = value; else el.value = value; } }
+function buildLimitForms() {
+  const kinds = Object.keys(limits.controller.messages.settings);
+  set("msgForm", `<table class="edit"><tr><th>Message</th>${MSG_FIELDS.map(([, l]) => `<th>${l}</th>`).join("")}<th>received</th><th>too large</th><th>over shared cap</th><th>over device cap</th></tr>${
+    kinds.map(k => `<tr><td>${k}</td>${MSG_FIELDS.map(([f]) => `<td><input type="number" step="any" id="m|${k}|${f}"></td>`).join("")}${["received","too_large","total_rate","device_rate"].map(c => `<td class="num" id="c|${k}|${c}">0</td>`).join("")}</tr>`).join("")}</table>`);
+  set("apiForms", [["controller","Controller API"],["dashboard","Dashboard (this page)"]].map(([t, title]) => `<div>
+    <div class="row"><b>${title}</b><label><input type="checkbox" id="a|${t}|enabled"> enabled</label></div>
+    <table class="edit">${API_FIELDS.map(([f, l]) => `<tr><td>${l}</td><td><input type="number" step="any" id="a|${t}|${f}"></td></tr>`).join("")}</table>
+    <div class="row" style="margin-top:6px"><button class="primary" data-api="${t}">Apply</button></div>
+    <table>${API_COUNTS.map(([f, l]) => `<tr><td>${l}</td><td class="num" id="n|${t}|${f}">0</td></tr>`).join("")}</table>
+    <div class="note" id="x|${t}"></div></div>`).join(""));
+}
+function renderLimits() {
+  if (!limits) return;
+  options("floodDevice", S.devices.map(d => d.id).sort().map(i => [i, i]));
+  options("spamDevice", S.devices.map(d => d.id).sort().map(i => [i, i]));
+  options("testDevice", [...new Set(branches().flatMap(b => C.branches[b].members))].sort().map(i => [i, i]));
+  options("testBranch", branches().map(b => [b, b]));
+  const restart = $("testAction").value === "restart"; $("testDevice").hidden = !restart; $("testBranch").hidden = restart;
+  const c = limits.controller;
+  if (c) {
+    if (!document.getElementById("m|onboarding-hello|size")) buildLimitForms();
+    formValue("msgOn", c.messages.enabled);
+    set("msgState", c.messages.enabled ? '<span class="tag ok">protecting</span>' : '<span class="tag bad">limits OFF</span>');
+    for (const [k, s] of Object.entries(c.messages.settings)) {
+      for (const [f] of MSG_FIELDS) formValue(`m|${k}|${f}`, s[f]);
+      for (const [f, v] of Object.entries(c.messages.counters[k])) $(`c|${k}|${f}`).textContent = v.toLocaleString();
+    }
+    for (const [t, api] of [["controller", c.api], ["dashboard", limits.dashboard]]) {
+      if (!api) continue;
+      formValue(`a|${t}|enabled`, api.enabled);
+      for (const [f] of API_FIELDS) formValue(`a|${t}|${f}`, api.settings[f]);
+      for (const [f] of API_COUNTS) $(`n|${t}|${f}`).textContent = api.counters[f].toLocaleString();
+      $(`x|${t}`).textContent = `Fixed: at most ${api.fixed.connections} connections at once; idle clients disconnected after ${api.fixed.timeout_s} s.`;
+    }
+  } else set("msgState", '<span class="bad">controller not reachable (its API limit may be refusing the page)</span>');
+  const a = limits.attacker;
+  set("atkResults", (a && a.running ? `<div class="warn">running: ${esc(a.running)}…</div>` : "") + (a && a.results.length ? `<table>${a.results.slice().reverse().map(r => `<tr><td>${clock(r.ts)}</td><td class="wrap">${esc(r.result)} <span class="mut">(${r.seconds} s)</span></td></tr>`).join("")}</table>` : '<div class="mut">none yet</div>'));
+  set("testState", limits.running ? `running: ${esc(limits.running)}…` : "");
+  set("testResults", limits.tests.length ? `<table><tr><th>Time</th><th>Action</th><th>Flood</th><th>Limits</th><th>Members updated after</th><th>Forged messages arriving meanwhile</th></tr>${limits.tests.slice().reverse().map(t => `<tr><td>${clock(t.ts)}</td><td>${t.action} <b>${esc(t.target)}</b></td><td>${t.flood ? `${t.flood.toLocaleString()} ${esc(t.message)}` : "none"}</td><td class="${t.limits === "on" ? "ok" : "bad"}">${t.limits}</td><td>${t.ms !== null ? `<b>${t.ms} ms</b>` : `<span class="warn">${esc(t.note)}</span>`}</td><td>${t.arrived === null ? "–" : `${t.arrived.toLocaleString()} <span class="mut">(flood ${t.flood_active ? "still running" : "already over"})</span>`}</td></tr>`).join("")}</table>` : '<div class="mut">no tests yet</div>');
+  const h = limits.history, labels = h.map((_, i) => `-${h.length - i}s`);
+  const line = (name, color, key) => ({name, color, data:h.map(p => p[key])});
+  chart("cLim", {labels, empty:"collecting…", series:[line("received", "--acc", "received"), line("too large", "--vio", "too_large"), line("over shared cap", "--bad", "total_rate"), line("over device cap", "--alt", "device_rate"), line("API refused", "--warn", "api_refused")]});
+  chart("cBroker", {labels, empty:"collecting…", series:[line("broker: messages received", "--acc", "broker_received"), line("publishes dropped", "--bad", "broker_dropped")]});
+  const b = limits.broker;
+  set("brokerLimits", Object.keys(b.settings).length ? `<table>${Object.entries(BROKER_LABELS).filter(([k]) => k in b.settings).map(([k, l]) => `<tr><td>${l}</td><td class="num">${b.settings[k].toLocaleString()}</td></tr>`).join("")}</table>` : '<div class="warn">No configuration found. Run <code>python3 generate.py</code> and restart the stack.</div>');
+  set("brokerStats", `<table>${BROKER_STATS.map(([k, l]) => { const v = b.statistics["broker/" + k]; return `<tr><td>${l}</td><td class="num">${v === undefined ? "–" : /^\d+$/.test(v) ? (+v).toLocaleString() : esc(v)}</td></tr>`; }).join("")}</table><div class="note">Published by the broker itself every 2 s. Messages dropped for being too large are not counted there; use the probe button.</div>`);
+}
+function numbersFrom(prefix, fields) {      // only the fields the operator changed
+  const out = {};
+  for (const [f] of fields) { const id = prefix + f; if (dirty.has(id)) { if ($(id).value.trim() === "") throw new Error("empty value for " + f); out[f] = +$(id).value; } }
+  return out;
+}
+function applyLimits(body, ids, message) {
+  return post("/api/limits", body, message).then(o => { if (o) ids.forEach(i => { dirty.delete(i); $(i) && $(i).classList.remove("dirty"); }); });
+}
+function applyMessages() {
+  try {
+    const messages = {};
+    for (const k of Object.keys(limits.controller.messages.settings)) { const v = numbersFrom(`m|${k}|`, MSG_FIELDS); if (Object.keys(v).length) messages[k] = v; }
+    applyLimits({target:"controller", messages:{enabled:$("msgOn").checked, messages}}, [...dirty].filter(i => i === "msgOn" || i.startsWith("m|")), `Message limits applied (${$("msgOn").checked ? "on" : "OFF"}).`);
+  } catch (e) { toast(e.message, true); }
+}
+function applyApi(target) {
+  try {
+    const api = {...numbersFrom(`a|${target}|`, API_FIELDS), enabled:$(`a|${target}|enabled`).checked};
+    applyLimits({target, api}, [...dirty].filter(i => i.startsWith(`a|${target}|`)), `API limits applied to the ${target}.`);
+  } catch (e) { toast(e.message, true); }
+}
+function clearAll(body, message) {
+  dirty.clear(); document.querySelectorAll("input.dirty").forEach(i => i.classList.remove("dirty"));
+  Promise.all([post("/api/limits", {target:"controller", ...body}), post("/api/limits", {target:"dashboard", ...body})]).then(r => { if (r.every(Boolean)) toast(message); });
+}
+document.addEventListener("input", ev => { const el = ev.target; if (el.id && (el.id === "msgOn" || /^[ma]\|/.test(el.id))) { dirty.add(el.id); if (el.type === "number") el.classList.add("dirty"); } });
+
 // ---------------------------------------------------------------- loop & events
 function render() {
   if (!S) return;
   renderHeader();
-  ({overview:renderOverview, tree:renderTree, devices:renderDevices, messages:renderMessages, charts:renderCharts, network:renderNetwork})[tab]();
+  ({overview:renderOverview, tree:renderTree, devices:renderDevices, messages:renderMessages, charts:renderCharts, network:renderNetwork, limits:renderLimits})[tab]();
 }
 let busy = false, again = false;
 async function tick() {
@@ -627,6 +768,7 @@ async function tick() {
     if (!older) C = fetched;
     if (tab === "network" && ticks++ % 2 === 0 || tab === "network" && !attackerState) attackerState = await getJson("/api/attacker").catch(() => null);
     if (tab === "tree" && C) await loadOp();
+    if (tab === "limits") limits = await getJson("/api/limits").catch(() => limits);
     $("live").classList.add("on"); $("liveText").textContent = "live " + new Date().toLocaleTimeString();
     render();
   } catch (e) { $("live").classList.remove("on"); $("liveText").textContent = "disconnected – retrying"; console.warn(e); }
@@ -669,6 +811,13 @@ document.addEventListener("click", ev => {
   if (d.tab) showTab(d.tab);
   else if (d.step) { stopPlay(); step = +d.step; render(); }
   else if (d.attack) post("/api/attack", {attack:d.attack, topic:$("atkTopic").value || null}, o => `Attacker sent "${o.attack}" on ${o.topic}.`);
+  else if (d.flood) post("/api/attack", {attack:d.flood, message:$("floodMsg").value, device:$("floodDevice").value || "gateway", count:+(d.flood === "broker_connections" ? $("connCount").value : $("floodCount").value)}, "Attack started.");
+  else if (d.api) applyApi(d.api);
+  else if (d.act === "msgApply") applyMessages();
+  else if (d.act === "limRestore") clearAll({restore:true}, "Default limits restored.");
+  else if (d.act === "limCounters") clearAll({reset_counters:true}, "Counts cleared.");
+  else if (d.act === "spam") post("/api/device", {device_id:$("spamDevice").value, cmd:"spam"}, `Told ${$("spamDevice").value} to send 40 requests at once.`);
+  else if (d.act === "testRun") post("/api/limits/test", {action:$("testAction").value, branch:$("testBranch").value, device:$("testDevice").value, count:+$("testCount").value, message:$("testMsg").value}, "Test started.");
   else if (d.png) { const a = document.createElement("a"); a.href = $(d.png).toDataURL("image/png"); a.download = d.png.slice(1) + ".png"; a.click(); }
   else if (d.act === "reset") {
     // two-click confirmation
@@ -689,6 +838,7 @@ document.addEventListener("click", ev => {
 $("treeBranch").addEventListener("change", () => { selOp = "live"; opData = null; selNode = null; stopPlay(); render(); });
 $("treeOp").addEventListener("change", async e => { selOp = e.target.value; step = 1; stopPlay(); await loadOp(); render(); });
 ["logDevice","logKind","logSearch","devSearch","devFilter"].forEach(i => $(i).addEventListener("input", render));
+$("testAction").addEventListener("change", render);
 $("netDelay").addEventListener("input", e => $("netDelayV").textContent = e.target.value + " ms");
 $("netLoss").addEventListener("input", e => $("netLossV").textContent = e.target.value + " %");
 setInterval(tick, 1000); tick(); requestAnimationFrame(drawFlow);

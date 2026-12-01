@@ -51,6 +51,7 @@ class Controller:
         self._scaling: list[dict[str, int]] | None = None
         self.limits = ControllerLimits()
         self._last_notice: dict[str, float] = {}
+        self.server: LimitedServer | None = None      # set by main(); its API limits are adjustable too
 
         self.client = new_client("controller")
         self.client.on_connect = self._on_connect
@@ -83,6 +84,7 @@ class Controller:
     def reset(self) -> dict[str, Any]:
         with self.lock:
             self._build()
+        self.set_limits({"restore": True, "reset_counters": True})
         self.events.emit("controller_reset")
         return {"reset": True}
 
@@ -110,7 +112,7 @@ class Controller:
         if len(parts) != 3 or parts[0] != BOOTSTRAP:
             return
         device_id, kind = parts[1], parts[2]
-        if kind not in self.limits.size:
+        if not self.limits.known(kind):
             return
         if not self.limits.admit(kind, len(msg.payload)):       # before any parsing or cryptography
             return self._reject("rate_limited", message=kind, reason="message too large or too many of this type")
@@ -138,6 +140,36 @@ class Controller:
             return True
         self._reject("rate_limited", device=device_id, message=kind, reason="this device is sending too often")
         return False
+
+    # ------------------------------------------------------------- rate limits
+    def limit_state(self) -> dict[str, Any]:
+        return {"messages": self.limits.state(), "api": self.server.limits.state() if self.server else None}
+
+    def set_limits(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Operator only (API token). Keys: messages, api, restore, reset_counters."""
+        if not isinstance(body, dict) or not body or not set(body) <= {"messages", "api", "restore", "reset_counters"}:
+            raise ValueError("expected messages, api, restore or reset_counters")
+        api = self.server.limits if self.server else None
+        with self.lock:
+            if body.get("restore"):
+                self.limits.restore()
+                if api:
+                    api.restore()
+            if "messages" in body:
+                self.limits.update(body["messages"])
+            if "api" in body:
+                if api is None:
+                    raise ValueError("the API server is not running")
+                api.update(body["api"])
+            if body.get("reset_counters"):
+                self.limits.reset_counters()
+                self._last_notice = {}
+                if api:
+                    api.reset_counters()
+        if "messages" in body or "api" in body or body.get("restore"):
+            self.events.emit("limits_changed", message_limits=self.limits.enabled,
+                             api_limits=api.enabled if api else None)
+        return self.limit_state()
 
     def _handle_control(self, topic: str, payload: bytes) -> None:
         command = self.guard.accept(topic, payload)
@@ -478,6 +510,9 @@ class Controller:
 
 def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
     class Handler(JsonHandler):
+        def unlimited(self) -> bool:
+            return self.path == "/limits" and self.has_token(controller.api_token)
+
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
             try:
@@ -485,6 +520,8 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
                     self.send_json(200 if controller.ready else 503, {"ready": controller.ready})
                 elif not self.has_token(controller.api_token):
                     self.refuse("Authorization" in self.headers)
+                elif url.path == "/limits":
+                    self.send_json(200, controller.limit_state())
                 elif url.path == "/state":
                     self.send_json(200, controller.state())
                 elif url.path == "/op":
@@ -502,6 +539,8 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
                 return self.refuse("Authorization" in self.headers)
             try:
                 body = self.read_json()
+                if self.path == "/limits":
+                    return self.send_json(200, controller.set_limits(body))
                 if self.path == "/revoke":
                     self.send_json(200, controller.revoke(body["branch"], body["device_id"]))
                 elif self.path == "/join":
@@ -522,7 +561,8 @@ def make_handler(controller: Controller):  # type: ignore[no-untyped-def]
 def main() -> None:
     controller = Controller(load_topology())
     controller.start()
-    LimitedServer(("0.0.0.0", 8080), make_handler(controller), rate=100, burst=300).serve_forever()
+    controller.server = LimitedServer(("0.0.0.0", 8080), make_handler(controller), rate=100, burst=300)
+    controller.server.serve_forever()
 
 
 if __name__ == "__main__":

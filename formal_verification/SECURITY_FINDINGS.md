@@ -47,7 +47,8 @@ Results: [scyther/SCYTHER_RESULTS.md](scyther/SCYTHER_RESULTS.md)
 - A freshly restarted component can accept one captured command, hello or sensor message again, because
   replay state is held in memory.
 - Flooding the broker can still deny service; a sustained flood of one message type can still delay that
-  type at the controller.
+  type at the controller. Measured: during a hello flood a restarting device rejoined in about 2.7 s with the
+  controller limits on and 0.7-0.9 s with them off (baseline 36 ms).
 - An on-path attacker can delay onboarding (the challenge message is unsigned).
 - Management tokens travel over plain HTTP inside the simulation network.
 - Keys are plain files or process memory, with no hardware protection.
@@ -81,7 +82,7 @@ cryptographic algorithms are sound, and the component under attack has not just 
 - Onboarding request replay
 - Onboarding response replay
 - Onboarding relay to another controller
-- Onboarding hello flooding
+- Challenge requests by anyone but the device itself
 - Key delivery replay
 - Resync request replay
 - Resync by a revoked member

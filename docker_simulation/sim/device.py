@@ -205,6 +205,8 @@ class Device:
             self._attack_forge_rekey(command.get("branch"))
         elif cmd == "attack_impersonate":
             self._attack_impersonate(command.get("branch"))
+        elif cmd == "spam":
+            self._spam()
         elif cmd == "report":
             self._report()
         elif cmd == "netem":
@@ -363,6 +365,13 @@ class Device:
             if self.session is None or now - self._last_resync.get(branch, 0) < RESYNC_COOLDOWN_S:
                 return
             self._last_resync[branch] = now
+        self._send_resync(branch)
+        self.events.emit("resync_requested", branch=branch, reason=reason)
+
+    def _send_resync(self, branch: str) -> None:
+        with self.lock:
+            if self.session is None:
+                return
             self._resync_counter += 1
             counter, nonce = self._resync_counter, os.urandom(12)
             ct = AESGCM(self.session).encrypt(nonce, b"resync",
@@ -371,7 +380,17 @@ class Device:
                 "branch": branch, "counter": counter, "nonce": base64.b64encode(nonce).decode(),
                 "ciphertext": base64.b64encode(ct).decode(),
             }).encode(), qos=1)
-        self.events.emit("resync_requested", branch=branch, reason=reason)
+
+    # ------------------------------------------------- rate-limit demonstration
+    def _spam(self, count: int = 40) -> None:
+        """Misbehave: send many genuine resync requests at once, ignoring our own cool-down."""
+        branch = next(iter(self.lkh), None)
+        if branch is None or self.session is None:
+            self.events.emit("insider_attack_skipped", reason="no keys held yet")
+            return
+        for _ in range(count):
+            self._send_resync(branch)
+        self.events.emit("insider_attack", attack=f"send {count} resync requests at once", branch=branch)
 
     # ------------------------------------------- insider attacks (demonstration)
     def _attack_forge_rekey(self, branch: str | None) -> None:

@@ -50,6 +50,7 @@ Within about 10 s every device is `active`. The page asks for this token; it cha
 | **Messages** | Animated publisher → broker → subscriber flow; broker view (ciphertext) next to a demo-only decrypted sample; key-exchange traffic |
 | **Charts & experiments** | Batch revoke/re-add runs, CSV download, charts with PNG export, scaling computation for 4–1024 members |
 | **Network & attacks** | Replay, tamper, redirect, forge; delay/loss per container |
+| **Rate limits** | View, change or switch off controller and API limits; run floods; time key delivery during a flood; broker limits and statistics |
 
 Also: **Key tree → Refresh all keys** (new keys sent privately to each member), and on a device panel
 **Insider: forge rekey** / **Insider: impersonate** (a legitimate member attacking; both are rejected).
@@ -68,6 +69,21 @@ Stop and clean up (`-v` drops provisioned keys so the next run is fresh):
 ```bash
 docker compose down -v
 ```
+
+## See the rate limits in action
+Open the **Rate limits** tab. **Reset simulation** restores all defaults and clears the counts.
+1. Press **Flood controller**: *over shared cap* rises, and the chart shows received and dropped messages.
+2. Press **Oversized messages**, **Guess API tokens** and **Burst the API**: read the results list and the counts.
+3. Choose a *Real device* and press **Send too often**: only *over device cap* rises.
+4. Change a value (or untick *enabled*), press **Apply**, and repeat.
+5. **Do real members still get keys?** times a key refresh or a device restart during a flood. Compare a flood
+   of 0 with 20000, with limits on and off. Expect a restart during a hello flood to be **slower with limits on**:
+   forged hellos use up the shared cap (see the measurements in
+   [CONTROLLER_BROKER_LIMITATIONS.md](CONTROLLER_BROKER_LIMITATIONS.md)).
+6. **Broker**: **Oversized message to broker** and **Open many connections** show its limits.
+
+Broker limits live in `mosquitto/mosquitto.conf`, which `generate.py` writes (edit `broker_config` there), and
+take effect after `docker compose down -v && docker compose up -d`.
 
 ## Run a larger topology
 ```bash

@@ -128,10 +128,56 @@ try {
   await click('#resetBtn'); await sleep(4000); await click('[data-tab=devices]');
   check('reset: 5 devices again', await waitFor(`document.querySelectorAll('#devTable tr.pick').length===5 && [...document.querySelectorAll('#devTable .tag')].every(t=>t.innerText==='active')`, 30000), await text('#devTable'));
 
+  // rate limits
+  await click('[data-tab=limits]');
+  check('limit forms appear', await waitFor(`document.querySelectorAll('#msgForm input').length===20 && document.querySelectorAll('#apiForms input').length===10 && document.getElementById('m|onboarding-hello|size').value==='4096'`), await text('#msgForm'));
+  check('broker limits and statistics', await waitFor(`document.querySelector('#brokerLimits').innerText.includes('524,288') && /clients connected\\s+\\d/.test(document.querySelector('#brokerStats').innerText)`), (await text('#brokerLimits')) + await text('#brokerStats'));
+  const num = id => `Number(document.getElementById('${id}').textContent.replace(/,/g,''))`;
+  const result = word => `document.querySelector('#atkResults').innerText.includes(${JSON.stringify(word)})`;
+  await choose('#floodDevice', 'gateway'); await click('[data-flood=flood]');
+  check('flood shows capped messages', await waitFor(num('c|onboarding-hello|total_rate') + '>1000', 40000), await text('#msgForm'));
+  check('flood result listed', await waitFor(result('forged onboarding-hello'), 40000), await text('#atkResults'));
+  check('top bar counts drops', await ev(`[...document.querySelectorAll('#kpi div')].some(d=>d.innerText.includes('rate-limited') && Number(d.querySelector('b').textContent)>1000)`), await text('#kpi'));
+  await shot('8-limits-flood');
+  // typing is not overwritten by the live refresh; Apply sends only what changed
+  const box = '[id="m|resync-request|device_burst"]';
+  await ev(`document.querySelector('${box}').focus()`); await ev(`document.querySelector('${box}').value=''`);
+  await send('Input.insertText', {text: '3'}); await ev(`document.querySelector('${box}').blur()`); await sleep(2500);
+  check('edited value is kept while the page refreshes', await ev(`document.querySelector('${box}').value==='3'`), await ev(`document.querySelector('${box}').value`));
+  await click('[data-act=msgApply]'); await sleep(2000);
+  const applied = () => ev(`fetch('/api/limits').then(r=>r.json()).then(l=>[l.controller.messages.enabled,l.controller.messages.settings['resync-request'].device_burst])`);
+  check('changed limit reaches the controller', JSON.stringify(await applied()) === '[true,3]', JSON.stringify(await applied()));
+  await choose('#spamDevice', 'vendor'); await click('[data-act=spam]');
+  check('spamming device is limited', await waitFor(num('c|resync-request|device_rate') + '>=35'), await text('#msgForm'));
+  await click('#msgOn'); await click('[data-act=msgApply]');
+  check('limits switched off', await waitFor(`document.querySelector('#msgState').innerText.includes('OFF')`), await text('#msgState'));
+  await click('[data-act=limRestore]');
+  check('defaults restored', await waitFor(`document.querySelector('#msgState').innerText.includes('protecting') && document.querySelector('${box}').value==='10'`), await ev(`document.querySelector('${box}').value`));
+  await click('[data-act=limCounters]'); check('counts cleared', await waitFor(num('c|onboarding-hello|total_rate') + '===0'));
+  for (const [button, word] of [['controller_oversized', '100000 bytes'], ['token_guess', 'wrong tokens'], ['api_burst', 'requests to the controller API'], ['broker_oversized', 'no, dropped'], ['broker_connections', 'accepted']]) {
+    await click(`[data-flood=${button}]`);
+    check(`button ${button}`, await waitFor(result(word), 60000), await text('#atkResults'));
+    await waitFor(`!document.querySelector('#atkResults').innerText.includes('running:')`, 30000);
+  }
+  check('API refusals counted', await waitFor(num('n|controller|too_many_requests') + '>0'));
+  await ev(`document.getElementById('a|dashboard|rate').focus()`);
+  await choose('[id="a|dashboard|rate"]', '1'); await click('[data-api=dashboard]');
+  check('too low dashboard limit is refused', await waitFor(`document.querySelector('#toast').innerText.includes('rate must be')`), await text('#toast'));
+  await sleep(500); for (let i = errors.length - 1; i >= 0; i--) if (errors[i].includes('400') && errors[i].includes('/api/limits')) errors.splice(i, 1);   // that refusal is expected
+  await click('[data-act=limRestore]'); await sleep(1500);
+  for (const [action, count] of [['refresh', '0'], ['restart', '20000']]) {
+    await choose('#testAction', action); await sleep(500); if (action === 'restart') await choose('#testDevice', 'vendor');
+    await choose('#testCount', count); await click('[data-act=testRun]');
+    check(`effect test ${action}`, await waitFor(`(()=>{const r=document.querySelector('#testResults tr:nth-child(2)'); return !!r && r.innerText.includes('${action}') && r.innerText.includes(' ms')})()`, 60000), await text('#testResults'));
+    await waitFor(`!document.querySelector('#atkResults').innerText.includes('running:')`, 60000);
+  }
+  check('traffic charts painted', await ev(`['cLim','cBroker'].every(i=>{const c=document.getElementById(i); return c.width>100 && c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(v=>v>0)})`));
+  await shot('9-limits');
+
   // phone width, dark theme
   await send('Emulation.setDeviceMetricsOverride', {width: 400, height: 850, deviceScaleFactor: 1, mobile: false});
   await send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-color-scheme', value: 'dark'}]});
-  for (const t of ['overview', 'tree', 'devices', 'messages', 'charts', 'network']) { await click(`[data-tab=${t}]`); await sleep(700); check(`narrow ${t}: no page overflow`, await ev('document.documentElement.scrollWidth<=401'), await ev('document.documentElement.scrollWidth')); }
+  for (const t of ['overview', 'tree', 'devices', 'messages', 'charts', 'network', 'limits']) { await click(`[data-tab=${t}]`); await sleep(700); check(`narrow ${t}: no page overflow`, await ev('document.documentElement.scrollWidth<=401'), await ev('document.documentElement.scrollWidth')); }
   check('no JavaScript errors', errors.length === 0, errors.join(' | '));
 } catch (e) { check('script', false, e.stack); }
 console.log(`${passes} passed, ${fails} failed. Screenshots: ${OUT}`);

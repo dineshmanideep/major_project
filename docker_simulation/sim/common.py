@@ -21,7 +21,7 @@ import paho.mqtt.client as mqtt
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from sim.limits import RateLimiter
+from sim.limits import MAX_CONNECTIONS, REQUEST_TIMEOUT_S, ApiLimits
 from src import pq_auth
 from src.topic_keys import KEY_LENGTH
 
@@ -188,14 +188,15 @@ class LimitedServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, address, handler, rate: float = 50, burst: float = 200, max_connections: int = 64) -> None:
+    def __init__(self, address, handler, rate: float = 50, burst: float = 200,
+                 max_connections: int = MAX_CONNECTIONS, **floors: float) -> None:
         super().__init__(address, handler)
-        self.requests_limit = RateLimiter(rate, burst)
-        self.failure_limit = RateLimiter(1 / 6, 10)          # 10 wrong credentials, then one per 6 s
+        self.limits = ApiLimits(rate, burst, **floors)
         self.slots = threading.BoundedSemaphore(max_connections)
 
     def process_request(self, request, client_address) -> None:
         if not self.slots.acquire(blocking=False):
+            self.limits.counters["connections_refused"] += 1
             return self.shutdown_request(request)             # full: drop instead of piling up threads
         try:
             super().process_request(request, client_address)
@@ -213,18 +214,23 @@ class LimitedServer(ThreadingHTTPServer):
 class JsonHandler(BaseHTTPRequestHandler):
     """Small base class for the JSON HTTP APIs."""
 
-    timeout = 10                                              # a slow or stalled client is disconnected
+    timeout = REQUEST_TIMEOUT_S                               # a slow or stalled client is disconnected
     HEALTH_PATHS = ("/health", "/api/health")
 
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        limit = getattr(self.server, "requests_limit", None)
-        if limit and self.path not in self.HEALTH_PATHS and not limit.allow(self.client_address[0]):
+        limits = getattr(self.server, "limits", None)
+        if limits and self.path not in self.HEALTH_PATHS and not self.unlimited() \
+                and not limits.allow_request(self.client_address[0]):
             self.close_connection = True
             self.send_json(429, {"error": "too many requests, slow down"})
             return False
         return True
+
+    def unlimited(self) -> bool:
+        """Requests exempt from the request limit: the operator's own limit controls."""
+        return False
 
     def refuse(self, tried_credentials: bool, code: int = 401, body: bytes | None = None,
                ctype: str = "application/json") -> None:
@@ -232,8 +238,8 @@ class JsonHandler(BaseHTTPRequestHandler):
 
         Correct credentials are checked first and are never blocked by this.
         """
-        failures = getattr(self.server, "failure_limit", None)
-        if tried_credentials and failures and not failures.allow(self.client_address[0]):
+        limits = getattr(self.server, "limits", None)
+        if tried_credentials and limits and not limits.allow_failure(self.client_address[0]):
             return self.send_json(429, {"error": "too many failed logins, wait before trying again"})
         self.send_raw(code, body or json.dumps({"error": "valid token required"}).encode(), ctype)
 

@@ -1,6 +1,6 @@
 # Controller and Broker Limitations — Existing Gaps and Proposed Solutions
 
-Status on 30 November 2026. **Implemented: C1 and C4.** Everything else is not started. Pick items by their ID.
+Status on 1 December 2026. **Implemented: B3, C1 and C4.** Everything else is not started. Pick items by their ID.
 
 Effort: **S** small, **M** medium, **L** large.
 
@@ -10,7 +10,7 @@ Effort: **S** small, **M** medium, **L** large.
 |---|---|---|---|---|---|
 | **B1** | Anonymous: anyone can connect | Username and password per component, created by the provisioner | S–M | A compromised device can still connect as itself | Not started |
 | **B2** | Anyone can publish or subscribe to any topic | Access rules (ACL): each device only its own bootstrap, control, event and branch topics; revocation removes access | M | The broker operator can ignore its own rules | Not started |
-| **B3** | No size or connection limits | Set maximum packet size, connections, queued and in-flight messages | S | Floods within the limits | Not started |
+| **B3** | No size or connection limits | Set maximum packet size, connections, queued and in-flight messages | S | Floods within the limits; filling the connection slots blocks reconnecting clients | **Implemented** |
 | **B4** | No per-client rate limit | As far as known, Mosquitto has none built in (check the current version). Options: a plugin, container firewall rules, or a broker with rate limiting such as EMQX | M–L | Large distributed floods | Not started |
 | **B5** | Plain TCP: topic names and traffic patterns are visible | TLS with certificates; a post-quantum hybrid key exchange if the TLS library supports it (needs checking) | M | The broker itself still sees topic names | Not started |
 | **B6** | Single broker; if it stops, everything stops | Reconnect with backoff, plus a second broker or a cluster | L | More moving parts | Not started |
@@ -102,4 +102,32 @@ most once a second and counted on the page.
 | Request body | 64 KB |
 
 Health checks are exempt from the request limit.
+
+**B3, broker limits** (`broker_config` in `generate.py`): message 524,288 B, packet 600,000 B, connections 300
+(more for very large topologies), 20 in-flight and 10,000 queued messages and 16 MB queued per client. There is
+still no per-client rate limit (B4) and no login (B1).
+
+**Web page.** The *Rate limits* tab shows every value and count, lets the operator change or switch off the
+controller and API limits, runs floods, and shows broker statistics. Broker limits are read-only there.
+
+## Measured effect of the controller limits
+
+Median of 5 runs, 5 devices, all containers on one host, 1 December 2026. The flood was running when timing
+started; its speed is set by the attacker container.
+
+| Test | Forged flood | Limits on | Limits off |
+|---|---|---|---|
+| Refresh a branch's keys | none | 3.1 ms | 3.0 ms |
+| Refresh | 20,000 hellos | 2.1 ms | 2.0 ms |
+| Restart a device until it holds keys | none | 36 ms | 35 ms |
+| Restart | 20,000 hellos in its name | 2,778 ms | 744 ms |
+| Restart | 50,000 hellos in its name | 2,734 ms | 899 ms |
+| Restart | 20,000 resync requests | 34 ms | 41 ms |
+
+- **The message limits did not make members faster here.** During a hello flood they made rejoining slower: forged
+  hellos use up the shared cap of 500 per second, so the real device's hello is dropped and it retries 3 s later.
+- With limits off the controller kept up with the flood, so signature checks were not the bottleneck at this rate.
+- **Do not claim in the paper that rate limiting improves availability.** What is shown is a bound on the work a
+  flood causes. Fixing the shared cap needs broker identities (B1, B2); raising it is a partial measure.
+- The default values were chosen by estimate and are not tuned.
 

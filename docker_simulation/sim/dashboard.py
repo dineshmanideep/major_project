@@ -42,6 +42,7 @@ class Collector:
         self.event_master = (PROVISION_DIR / "events" / "master.key").read_bytes()
         self.host_master = (PROVISION_DIR / "events" / "host.key").read_bytes()
         self.operator = load_private(PROVISION_DIR / "operator.key")
+        self.broker: dict[str, str] = {}                     # latest $SYS statistics
         self.issued = 0
         self.seen_macs: deque = deque(maxlen=20000)
         self.seen_set: set = set()
@@ -92,7 +93,7 @@ class Collector:
         return event
 
     def _on_connect(self, client, userdata, flags, rc, props=None) -> None:  # type: ignore[no-untyped-def]
-        client.subscribe("#", 0)
+        client.subscribe([("#", 0), ("$SYS/#", 0)])
         self.ready = True
         self.control("all", {"cmd": "report"})  # learn the state of already-running parts
 
@@ -100,7 +101,10 @@ class Collector:
     def _on_message(self, client, userdata, msg) -> None:  # type: ignore[no-untyped-def]
         topic = msg.topic
         try:
-            if topic.startswith(EVENTS + "/"):
+            if topic.startswith("$SYS/"):
+                with self.lock:
+                    self.broker[topic[5:]] = msg.payload.decode("utf-8", errors="replace")[:80]
+            elif topic.startswith(EVENTS + "/"):
                 event = self._authentic_event(topic[len(EVENTS) + 1:], msg.payload)
                 if event is None:
                     with self.lock:
@@ -360,6 +364,164 @@ class Experiment:
         self.status.update(running=False, message=message)
 
 
+BROKER_CONFIG = Path("/config/mosquitto.conf")
+BROKER_SETTINGS = ("max_packet_size", "message_size_limit", "max_connections", "max_inflight_messages",
+                   "max_queued_messages", "max_queued_bytes")
+FLOOD_TEST_TIMEOUT_S = 30
+
+
+def broker_settings(path: Path = BROKER_CONFIG) -> dict[str, int]:
+    """The limits the broker was started with, read from the same configuration file."""
+    found = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[-2] in BROKER_SETTINGS and not parts[0].startswith("#"):
+                found[parts[-2]] = int(parts[-1])
+    return found
+
+
+class LimitMonitor:
+    """One sample per second of what the limits dropped, plus timed tests during a flood."""
+
+    def __init__(self, app: "App") -> None:
+        self.app = app
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.clear()
+
+    def clear(self) -> None:
+        with self.lock:
+            self.history: deque = deque(maxlen=90)
+            self.tests: list[dict[str, Any]] = []
+            self.running: str | None = None
+            self._last: dict[str, float] | None = None
+
+    @staticmethod
+    def totals(controller: dict[str, Any], broker: dict[str, str]) -> dict[str, float]:
+        counters = controller["messages"]["counters"].values()
+        out = {name: sum(c[name] for c in counters) for name in ("received", "too_large", "total_rate", "device_rate")}
+        api = (controller.get("api") or {}).get("counters", {})
+        out["api_refused"] = api.get("too_many_requests", 0) + api.get("bad_logins_blocked", 0)
+        out["broker_received"] = float(broker.get("broker/messages/received", 0))
+        out["broker_dropped"] = float(broker.get("broker/publish/messages/dropped", 0))
+        return out
+
+    def sample(self) -> None:
+        code, controller = self.app.controller_call("/limits", timeout=3)
+        if code != 200:
+            return
+        with self.app.collector.lock:
+            broker = dict(self.app.collector.broker)
+        now, current = time.time(), self.totals(controller, broker)
+        with self.lock:
+            if self._last is not None:                       # counters restart from zero after a reset
+                self.history.append({"t": int(now), **{k: max(0, v - self._last[k]) for k, v in current.items()}})
+            self._last = current
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.sample()
+            except Exception as exc:  # noqa: BLE001 - keep sampling
+                print(f"limit sample failed: {exc!r}")
+            time.sleep(1)
+
+    def received(self, message: str) -> int:
+        code, out = self.app.controller_call("/limits")
+        if code != 200:
+            raise ValueError("controller unavailable")
+        return out["messages"]["counters"][message]["received"]
+
+    # ---------------------------------------------------- "do members still get keys?"
+    def start_test(self, body: dict[str, Any]) -> dict[str, Any]:
+        action, count = body.get("action"), body.get("count", 0)
+        message = body.get("message", "onboarding-hello")
+        if action not in ("refresh", "restart"):
+            raise ValueError("action must be refresh or restart")
+        if not isinstance(count, int) or not 0 <= count <= 50_000:
+            raise ValueError("flood size must be from 0 to 50000")
+        code, state = self.app.controller_call("/state")
+        if code != 200:
+            raise ValueError("controller unavailable")
+        if action == "refresh":
+            target = body.get("branch")
+            if target not in state["branches"]:
+                raise ValueError("unknown branch")
+        else:
+            target = body.get("device")
+            with self.app.collector.lock:
+                known = target in self.app.collector.devices
+            if not known or not any(target in b["members"] for b in state["branches"].values()):
+                raise ValueError("choose a device that is currently a member")
+        with self.lock:
+            if self.running:
+                raise ValueError("a test is already running")
+            self.running = f"{action} {target}"
+        code, limits = self.app.controller_call("/limits")
+        row = {"ts": time.time(), "action": action, "target": target, "flood": count,
+               "message": message if count else None,
+               "limits": "on" if code == 200 and limits["messages"]["enabled"] else "off", "ms": None, "note": "running",
+               "arrived": None, "flood_active": None}
+        with self.lock:
+            self.tests = (self.tests + [row])[-12:]
+        self.thread = threading.Thread(target=self._test, args=(row, action, target, count, message), daemon=True)
+        self.thread.start()
+        return {"started": True}
+
+    def _test(self, row: dict[str, Any], action: str, target: str, count: int, message: str) -> None:
+        note, elapsed, arrived, active = "failed", None, None, None
+        try:
+            if count:
+                # forge messages in the name of the device under test: the worst case for it
+                victim = target if action == "restart" else "gateway"
+                before = self.received(message)
+                code, out = self.app.attacker_call(
+                    {"attack": "flood", "count": count, "message": message, "device": victim})
+                if code != 200:
+                    raise ValueError(out.get("error", "attacker unavailable"))
+                # measure only once the flood is really reaching the controller
+                deadline = time.time() + 15
+                while self.received(message) - before < min(200, count):
+                    if time.time() > deadline:
+                        raise ValueError("the flood did not reach the controller")
+                    time.sleep(0.05)
+                before = self.received(message)
+            started = time.time()
+            if action == "refresh":
+                code, out = self.app.controller_call("/refresh", {"branch": target}, timeout=30)
+                if code != 200:
+                    raise ValueError(out.get("error", "refresh refused"))
+                done = lambda: next((r["convergence_ms"] for r in self.app.collector.rekeys
+                                     if r["branch"] == target and r["key_version"] == out["key_version"]), None)
+            else:
+                self.app.collector.control(target, {"cmd": "restart"})
+
+                def done() -> float | None:
+                    steps = self.app.collector.devices[target]["steps"]
+                    return round((steps["keys"] - started) * 1000, 2) if steps.get("keys", 0) > started else None
+            while time.time() - started < FLOOD_TEST_TIMEOUT_S:
+                with self.app.collector.lock:
+                    elapsed = done()
+                if elapsed is not None:
+                    break
+                time.sleep(0.1)
+            note = "done" if elapsed is not None else f"not finished within {FLOOD_TEST_TIMEOUT_S} s"
+            if count:
+                code, out = self.app.attacker_call()
+                active = code == 200 and out.get("running") == "flood"
+                arrived = self.received(message) - before
+        except Exception as exc:  # noqa: BLE001 - report instead of dying silently
+            note = f"failed: {exc}"
+        with self.lock:
+            row.update(ms=elapsed, note=note, arrived=arrived, flood_active=active)
+            self.running = None
+
+    def state(self) -> dict[str, Any]:
+        with self.lock:
+            return {"history": list(self.history), "tests": [dict(t) for t in self.tests], "running": self.running}
+
+
 class App:
     def __init__(self) -> None:
         self.collector = Collector()
@@ -368,6 +530,8 @@ class App:
         self.operator_token = load_token("operator")
         self.control_token = load_token("control")
         self.attacker_token = load_token("attacker")
+        self.server: LimitedServer | None = None
+        self.monitor = LimitMonitor(self)
 
     def controller_call(self, path: str, body: dict[str, Any] | None = None, timeout: float = 10) -> tuple[int, Any]:
         return post_json(CONTROLLER_URL + path, body, timeout, token=self.control_token)
@@ -396,7 +560,7 @@ class App:
         device_id, cmd = body["device_id"], body["cmd"]
         if device_id not in self.collector.devices:
             return 400, {"error": "unknown device"}
-        if cmd not in ("offline", "online", "restart", "attack_forge_rekey", "attack_impersonate"):
+        if cmd not in ("offline", "online", "restart", "attack_forge_rekey", "attack_impersonate", "spam"):
             return 400, {"error": "unknown command"}
         self.collector.control(device_id, {"cmd": cmd})
         return 200, {"sent": cmd, "device_id": device_id}
@@ -414,6 +578,34 @@ class App:
         self.collector.control(target, {"cmd": "netem", "delay_ms": delay, "loss_pct": loss})
         return 200, {"target": target, "delay_ms": delay, "loss_pct": loss}
 
+    # --------------------------------------------------------------- rate limits
+    def limits(self) -> tuple[int, Any]:
+        code, controller = self.controller_call("/limits")
+        attacker_code, attacker = self.attacker_call()
+        with self.collector.lock:
+            statistics = dict(self.collector.broker)
+        return 200, {
+            "controller": controller if code == 200 else None,
+            "dashboard": self.server.limits.state() if self.server else None,
+            "attacker": {k: attacker[k] for k in ("results", "running")} if attacker_code == 200 else None,
+            "broker": {"settings": broker_settings(), "statistics": statistics},
+            **self.monitor.state(),
+        }
+
+    def set_limits(self, body: dict[str, Any]) -> tuple[int, Any]:
+        target = body.pop("target", None)
+        if target == "controller":
+            return self.controller_call("/limits", body)
+        if target != "dashboard" or self.server is None:
+            raise ValueError("target must be controller or dashboard")
+        if body.get("restore"):
+            self.server.limits.restore()
+        if "api" in body:
+            self.server.limits.update(body["api"])
+        if body.get("reset_counters"):
+            self.server.limits.reset_counters()
+        return 200, self.server.limits.state()
+
     def reset(self) -> tuple[int, Any]:
         self.experiment.cancel()
         for call in (lambda: self.host_call("/reset", {}), lambda: self.controller_call("/reset", {}),
@@ -421,6 +613,10 @@ class App:
             code, out = call()
             if code != 200:
                 return code, out
+        self.set_limits({"target": "dashboard", "restore": True, "reset_counters": True})
+        if self.monitor.thread:
+            self.monitor.thread.join(timeout=FLOOD_TEST_TIMEOUT_S + 5)
+        self.monitor.clear()
         self.collector.clear()
         self.experiment.status = {"running": False, "done": 0, "total": 0, "message": "idle"}
         self.collector.control("all", {"cmd": "reset"})
@@ -444,6 +640,9 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                 return True
             cookie = SimpleCookie(self.headers.get("Cookie", "")).get("mp1")
             return bool(cookie) and hmac.compare_digest(cookie.value.encode(), app.operator_token.encode())
+
+        def unlimited(self) -> bool:
+            return self.path.startswith("/api/limits") and self.logged_in()
 
         def tried_login(self) -> bool:
             return "Authorization" in self.headers or "mp1=" in self.headers.get("Cookie", "")
@@ -476,6 +675,8 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                     self.send_json(*app.controller_call(f"/op?{args}"))
                 elif url.path == "/api/scaling":
                     self.send_json(*app.controller_call("/scaling", None, timeout=60))
+                elif url.path == "/api/limits":
+                    self.send_json(*app.limits())
                 elif url.path == "/api/attacker":
                     self.send_json(*app.attacker_call())
                 elif url.path == "/api/rekeys.csv":
@@ -502,6 +703,10 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
                     self.send_json(*app.attacker_call(body))
                 elif path == "/api/device":
                     self.send_json(*app.device_command(body))
+                elif path == "/api/limits":
+                    self.send_json(*app.set_limits(body))
+                elif path == "/api/limits/test":
+                    self.send_json(200, app.monitor.start_test(body))
                 elif path == "/api/netem":
                     self.send_json(*app.netem(body))
                 elif path == "/api/reset":
@@ -526,8 +731,11 @@ def make_handler(app: App):  # type: ignore[no-untyped-def]
 def main() -> None:
     app = App()
     app.collector.start()
+    threading.Thread(target=app.monitor.run, daemon=True).start()
     print(f"dashboard login: http://localhost:8000/?token={app.operator_token}", flush=True)
-    LimitedServer(("0.0.0.0", 8000), make_handler(app), rate=50, burst=300).serve_forever()
+    app.server = LimitedServer(("0.0.0.0", 8000), make_handler(app), rate=50, burst=300,
+                               floor_rate=10, floor_burst=40)
+    app.server.serve_forever()
 
 
 if __name__ == "__main__":

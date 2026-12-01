@@ -466,11 +466,9 @@ done:
     free(aad);
 }
 
-static void request_resync(mp1_device *d, const char *branch, const char *reason) {
-    branch_state *b = find_branch(d, branch);
-    int64_t now = mp1_mono_us();
-    if (!d->has_session || !b || (b->last_resync_us && now - b->last_resync_us < RESYNC_COOLDOWN_US)) return;
-    b->last_resync_us = now;
+/* one resync request under the session key, with a new counter; 0 if sent */
+static int send_resync(mp1_device *d, const char *branch) {
+    int sent = -1;
     int64_t counter = ++d->resync_counter;
     uint8_t nonce[12], joined[22];
     size_t aad_len = 0;
@@ -485,9 +483,18 @@ static void request_resync(mp1_device *d, const char *branch, const char *reason
         char topic[MP1_NAME_LEN + 48];
         device_topic(d, "resync-request", topic, sizeof(topic));
         send_json(d, topic, m, 1);
-        emit_text(d, "resync_requested", "branch", branch, "reason", reason);
+        sent = 0;
     }
     free(aad);
+    return sent;
+}
+
+static void request_resync(mp1_device *d, const char *branch, const char *reason) {
+    branch_state *b = find_branch(d, branch);
+    int64_t now = mp1_mono_us();
+    if (!d->has_session || !b || (b->last_resync_us && now - b->last_resync_us < RESYNC_COOLDOWN_US)) return;
+    b->last_resync_us = now;
+    if (send_resync(d, branch) == 0) emit_text(d, "resync_requested", "branch", branch, "reason", reason);
 }
 
 static size_t lkh_aad(const char *branch, uint32_t target, uint32_t under, int64_t version, uint8_t *out) {
@@ -861,6 +868,17 @@ static void attack_impersonate(mp1_device *d, const char *wanted) {
     emit_text(d, "insider_attack_skipped", "reason", "no other publisher known on a held branch", NULL, NULL);
 }
 
+/* rate-limit demonstration: misbehave by sending many genuine requests at once */
+static void spam(mp1_device *d) {
+    branch_state *b = attack_branch(d, NULL);
+    if (!b || !d->has_session) {
+        emit_text(d, "insider_attack_skipped", "reason", "no keys held yet", NULL, NULL);
+        return;
+    }
+    for (int i = 0; i < 40; i++) send_resync(d, b->name);
+    emit_text(d, "insider_attack", "attack", "send 40 resync requests at once", "branch", b->name);
+}
+
 static void report(mp1_device *d) {
     emit_device_up(d);
     if (d->has_session) emit(d, "onboarded");
@@ -902,6 +920,7 @@ static void handle_control(mp1_device *d, const char *target_topic, cJSON *m) {
         restart(d);
     }
     else if (!strcmp(cmd, "report")) report(d);
+    else if (!strcmp(cmd, "spam")) spam(d);
     else if (!strcmp(cmd, "attack_forge_rekey")) attack_forge_rekey(d, get_string(m, "branch"));
     else if (!strcmp(cmd, "attack_impersonate")) attack_impersonate(d, get_string(m, "branch"));
     else if (!strcmp(cmd, "netem")) {

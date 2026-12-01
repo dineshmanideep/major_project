@@ -358,6 +358,70 @@ print(codes.count(401), codes.count(429))
     check("request bursts get 429", 429 in burst, sorted(set(burst)))
     check("service resumes after a short wait", wait(lambda: call("/api/state")[0] == 200, 20))
 
+    # ---- adjustable limits, floods from the page, broker limits
+    limit = lambda: call("/api/limits")[1]
+    kind = lambda name: limit()["controller"]["messages"]["counters"][name]
+    def attack(name, **options):
+        before = len(limit()["attacker"]["results"])
+        code, out = call("/api/attack", {"attack": name, **options})
+        if code != 200:
+            return str(out)
+        wait(lambda: not limit()["attacker"]["running"] and len(limit()["attacker"]["results"]) > before
+             or limit()["attacker"]["results"][-1:] and limit()["attacker"]["results"][-1]["attack"] == name, 90)
+        return limit()["attacker"]["results"][-1]["result"]
+    call("/api/limits", {"target": "controller", "restore": True, "reset_counters": True})
+    time.sleep(5)
+    check("limits page data is complete", all(limit()[k] for k in ("controller", "dashboard", "attacker", "broker")))
+    check("broker statistics and settings are shown", wait(
+        lambda: "broker/clients/connected" in limit()["broker"]["statistics"])
+        and limit()["broker"]["settings"].get("message_size_limit") == 524288, limit()["broker"])
+    text = attack("flood", message="onboarding-hello", count=5000, device="gateway")
+    check("flood from the page is capped", wait(lambda: kind("onboarding-hello")["total_rate"] > 1000), (text, kind("onboarding-hello")))
+    check("traffic history records the drops", wait(lambda: any(p["total_rate"] > 0 for p in limit()["history"])))
+    code, _ = call("/api/limits", {"target": "controller", "messages": {"enabled": False}, })
+    call("/api/limits", {"target": "controller", "reset_counters": True})
+    attack("flood", message="onboarding-hello", count=3000, device="gateway")
+    check("with limits off nothing is dropped", code == 200
+          and wait(lambda: kind("onboarding-hello")["received"] >= 2500) and kind("onboarding-hello")["total_rate"] == 0,
+          kind("onboarding-hello"))
+    code, out = call("/api/limits", {"target": "controller",
+                                     "messages": {"enabled": True, "messages": {"resync-request": {"size": 300}}}})
+    check("a limit can be changed", code == 200 and out["messages"]["settings"]["resync-request"]["size"] == 300, out)
+    attack("controller_oversized", message="resync-request", device="gateway")
+    check("oversized messages are counted", wait(lambda: kind("resync-request")["too_large"] >= 50), kind("resync-request"))
+    check("unsafe values are refused", call("/api/limits", {"target": "controller",
+          "messages": {"messages": {"resync-request": {"size": 1}}}})[0] == 400
+          and call("/api/limits", {"target": "dashboard", "api": {"rate": 1}})[0] == 400)
+    check("changing limits needs a login", call("/api/limits", {"target": "controller", "restore": True}, token="")[0] in (401, 429))
+    call("/api/limits", {"target": "controller", "restore": True, "reset_counters": True})
+    text = attack("token_guess")
+    check("token guessing from the page is blocked", "answered 429" in text and " 0 answered 429" not in text, text)
+    text = attack("api_burst")
+    check("API burst from the page is refused", "refused with 429" in text and " 0 refused" not in text, text)
+    check("API refusals are counted", limit()["controller"]["api"]["counters"]["too_many_requests"] > 0)
+    call("/api/device", {"device_id": "gateway", "cmd": "spam"})
+    check("a device sending too often is limited", wait(lambda: kind("resync-request")["device_rate"] >= 25), kind("resync-request"))
+    code, _ = call("/api/limits", {"target": "dashboard", "api": {"rate": 10, "burst": 40}})
+    codes = [call("/api/state")[0] for _ in range(80)]
+    restored = call("/api/limits", {"target": "dashboard", "restore": True})[0]
+    check("dashboard limit can be tightened and restored from the page", code == 200 and 429 in codes and restored == 200,
+          (code, sorted(set(codes)), restored))
+    text = attack("broker_oversized")
+    check("broker drops an oversized message", "1000-byte message: yes" in text and "no, dropped" in text, text)
+    text = attack("broker_connections", count=400)
+    check("broker caps connections", "refused" in text and " 0 refused" not in text, text)
+    for action, extra in (("refresh", {"branch": MOTOR}), ("restart", {"device": "vendor"})):
+        for flood in (0, 20000):
+            wait(lambda: not limit()["running"] and not limit()["attacker"]["running"], 90)
+            code, out = call("/api/limits/test", {"action": action, "count": flood, "message": "onboarding-hello", **extra})
+            ok = code == 200 and wait(lambda: limit()["tests"][-1]["note"] != "running", 60)
+            row = limit()["tests"][-1] if ok else out
+            print("      measured:", action, "flood", flood, "->", row.get("ms"), row.get("note"))
+            check(f"effect test: {action} with flood {flood} reports a result", ok and row["note"] != "", row)
+    wait(lambda: not limit()["attacker"]["running"], 90)
+    code, out = call("/api/refresh", {"branch": MOTOR})
+    check("everything works after the floods", code == 200 and wait(lambda: converged(MOTOR, out["key_version"]), 40), out)
+
     # ---- reset
     check("reset restores the factory scenario", reset(), state())
     check("reset clears versions and history", all(i["key_version"] == 1 and not i["revoked"] and not i["ops"]

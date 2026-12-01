@@ -360,6 +360,15 @@ class InteropTests(unittest.TestCase):
         self.bus.pump()
         self.assertEqual(self.reasons("vendor")[-1], "bad_signature")
 
+    def test_c_device_sending_too_often_is_limited(self):
+        before = len(self.bus.recorded("vendor/resync-request"))
+        self.send(*base.control("vendor", {"cmd": "spam"}))
+        self.assertGreaterEqual(self.controller.limits.by_kind["resync-request"]["device_rate"], 25)
+        self.assertEqual(len(self.bus.recorded("vendor/resync-request")) - before, 40)
+        self.controller.refresh(MOTOR)                          # it still receives key changes
+        self.bus.pump()
+        self.assertIn(("vendor", MOTOR, 2), self.controller.acks)
+
     def test_python_rejects_c_insider_attacks(self):
         self.send(*base.control("vendor", {"cmd": "attack_forge_rekey"}))
         self.last("rekey_bad_signature", "gateway"), self.last("rekey_bad_signature", "motor-01")
@@ -409,6 +418,7 @@ class AllCSubscribers(InteropTests):
     test_c_publisher_to_python_and_c_subscribers = test_revoke_join_refresh = None
     test_revoked_c_device_is_locked_out = test_c_rejects_forged_and_modified_rekey = None
     test_c_rejects_bad_telemetry = test_python_rejects_c_insider_attacks = None
+    test_c_device_sending_too_often_is_limited = None
     test_split_join_moving_c_devices_and_many_changes = test_offline_then_resync_and_restart = None
     test_c_device_in_second_branch_and_new_publisher = None
     test_c_device_obeys_only_operator_commands_and_authenticates_events = None
